@@ -1,6 +1,9 @@
 """
 Module xử lý tự động phát hiện và cắt bỏ viền đen (Auto-crop Black Borders)
-cho cả ảnh tĩnh và video bằng OpenCV & NumPy.
+chuyên dụng cho ảnh/video nội soi, siêu âm, capture card và webcam.
+Thuật toán chuẩn từ AutoCropNoiSoi:
+  Grayscale -> Threshold -> Erode 5x5 -> Largest External Contour -> BoundingRect -> Trim 4 cạnh
+Kết hợp tăng sáng/tương phản (alpha=1.08, beta=+8) và tăng độ nét 3x3 cho cả ảnh và video.
 """
 
 from dataclasses import dataclass
@@ -33,6 +36,20 @@ class CropBox:
     def to_ffmpeg_filter(self) -> str:
         """Chuyển đổi sang chuỗi bộ lọc crop của FFmpeg."""
         return f"crop={self.width}:{self.height}:{self.x}:{self.y}"
+
+
+# Ma trận kernel 5x5 để ăn mòn (erode) lọc nhiễu & chữ nhỏ nằm ngoài vùng nội soi
+ERODE_KERNEL = np.ones((5, 5), np.uint8)
+
+# Ma trận tích chập 3x3 tăng độ nét
+SHARPEN_KERNEL = np.array(
+    [
+        [0, -1, 0],
+        [-1, 5, -1],
+        [0, -1, 0],
+    ],
+    dtype=np.float32,
+)
 
 
 def _make_even_box(
@@ -78,96 +95,86 @@ def _make_even_box(
 
 def detect_frame_crop_box(
     frame: np.ndarray,
-    threshold: int = 15,
-    noise_ratio: float = 0.01,
+    threshold: int = 12,
+    trim: int = 6,
     min_border_px: int = 4,
     ensure_even: bool = False,
 ) -> Optional[CropBox]:
     """
-    Phát hiện vùng chứa nội dung thực tế trong một khung hình BGR (loại bỏ viền đen 4 cạnh).
+    Phát hiện vùng chứa nội dung chính (contour lớn nhất) trong một khung hình BGR,
+    tự động bỏ qua chữ/thông số nhỏ trên dải viền đen của máy nội soi/siêu âm.
 
     Args:
-        frame: Ảnh đầu vào dạng NumPy array (H, W, 3) theo hệ màu BGR của OpenCV.
-        threshold: Ngưỡng độ sáng tối thiểu (0-255) để phân biệt nội dung với viền đen.
-        noise_ratio: Tỷ lệ pixel sáng tối thiểu trên mỗi hàng/cột để chống nhiễu hạt
-                     từ webcam hoặc capture card (mặc định 1%).
-        min_border_px: Chỉ cắt nếu tổng viền bị loại bỏ >= giá trị này để tránh cắt vô ích.
+        frame: Ảnh đầu vào dạng NumPy array (H, W, 3) hệ màu BGR của OpenCV.
+        threshold: Ngưỡng độ sáng (mặc định 12).
+        trim: Số pixel gọt thêm vào trong ở cả 4 cạnh để loại sạch viền mờ (mặc định 6).
+        min_border_px: Chỉ cắt nếu tổng viền loại bỏ >= giá trị này.
         ensure_even: Ép kích thước width/height thành số chẵn (cần thiết cho video H.264).
-
-    Returns:
-        CropBox nếu tìm thấy nội dung hợp lệ, hoặc None nếu toàn bộ khung hình tối đen.
     """
     if frame is None or frame.size == 0:
         return None
 
     orig_h, orig_w = frame.shape[:2]
 
-    # Chuyển sang ảnh xám để đo độ sáng pixel
+    # 1. Chuyển ảnh xám & nhị phân hóa theo ngưỡng đen
     if frame.ndim == 3:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     else:
         gray = frame
 
-    # Mặt nạ nhị phân các pixel có độ sáng vượt ngưỡng đen
-    bright_mask = gray > threshold
+    _, mask = cv2.threshold(gray, int(threshold), 255, cv2.THRESH_BINARY)
 
-    # Đếm tỷ lệ pixel sáng trên từng hàng và từng cột để bỏ qua nhiễu đơn điểm (hot pixel)
-    row_bright_ratio = np.mean(bright_mask, axis=1)
-    col_bright_ratio = np.mean(bright_mask, axis=0)
+    # 2. Ăn mòn (erode 5x5) để loại bỏ nhiễu hạt & chữ nhỏ trên phần viền đen
+    mask = cv2.erode(mask, ERODE_KERNEL, iterations=1)
 
-    active_rows = np.where(row_bright_ratio >= noise_ratio)[0]
-    active_cols = np.where(col_bright_ratio >= noise_ratio)[0]
-
-    # Dự phòng: nếu vật thể sáng rất nhỏ (< noise_ratio), dùng ngưỡng lỏng hơn (> 0 pixel)
-    if active_rows.size == 0 or active_cols.size == 0:
-        active_rows = np.where(np.any(bright_mask, axis=1))[0]
-        active_cols = np.where(np.any(bright_mask, axis=0))[0]
-
-    # Nếu toàn bộ khung hình đều đen (ví dụ đang đóng nắp camera)
-    if active_rows.size == 0 or active_cols.size == 0:
+    # 3. Tìm tất cả đường viền ngoài và chọn vùng nội dung có diện tích lớn nhất
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
         return None
 
-    y1 = int(active_rows[0])
-    y2 = int(active_rows[-1]) + 1
-    x1 = int(active_cols[0])
-    x2 = int(active_cols[-1]) + 1
+    largest = max(contours, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(largest)
 
-    w = x2 - x1
-    h = y2 - y1
-
-    # Bỏ qua nếu vùng nội dung phát hiện quá nhỏ (có thể chỉ là nhiễu)
-    if w < 16 or h < 16:
+    # Bỏ qua nếu vùng phát hiện quá nhỏ (ảnh tối đen hoàn toàn)
+    if w < 32 or h < 32:
         return None
+
+    # 4. Gọt thêm `trim` pixel ở 4 cạnh để sát hoàn toàn mép vùng hình ảnh thực
+    trim_px = max(0, int(trim))
+    if trim_px > 0 and w > trim_px * 2 + 16 and h > trim_px * 2 + 16:
+        x += trim_px
+        y += trim_px
+        w -= trim_px * 2
+        h -= trim_px * 2
+
+    # Kẹp tọa độ an toàn trong phạm vi ảnh gốc
+    x = max(0, min(x, orig_w - 2))
+    y = max(0, min(y, orig_h - 2))
+    w = max(2, min(w, orig_w - x))
+    h = max(2, min(h, orig_h - y))
 
     if ensure_even:
-        x1, y1, w, h = _make_even_box(x1, y1, x2, y2, orig_w, orig_h)
+        x, y, w, h = _make_even_box(x, y, x + w, y + h, orig_w, orig_h)
 
-    # Nếu viền đen phát hiện quá nhỏ (< min_border_px), giữ nguyên khung hình gốc
-    removed_w = orig_w - w
-    removed_h = orig_h - h
-    if removed_w < min_border_px and removed_h < min_border_px:
+    if (orig_w - w) < min_border_px and (orig_h - h) < min_border_px:
         return CropBox(0, 0, orig_w, orig_h, orig_w, orig_h)
 
-    return CropBox(x=x1, y=y1, width=w, height=h, orig_width=orig_w, orig_height=orig_h)
+    return CropBox(x=x, y=y, width=w, height=h, orig_width=orig_w, orig_height=orig_h)
 
 
 def auto_crop_image(
     frame: np.ndarray,
-    threshold: int = 15,
-    noise_ratio: float = 0.01,
+    threshold: int = 12,
+    trim: int = 6,
 ) -> Tuple[np.ndarray, CropBox]:
     """
-    Tự động cắt bỏ viền đen cho ảnh tĩnh trước khi lưu.
-
-    Returns:
-        Tuple (ảnh_đã_cắt, CropBox). Nếu không tìm thấy viền đen hoặc ảnh tối hoàn toàn,
-        trả về ảnh gốc nguyên vẹn.
+    Tự động cắt bỏ viền đen cho ảnh tĩnh theo thuật toán Contour lớn nhất + Trim.
     """
     orig_h, orig_w = frame.shape[:2]
     box = detect_frame_crop_box(
         frame,
         threshold=threshold,
-        noise_ratio=noise_ratio,
+        trim=trim,
         ensure_even=False,
     )
 
@@ -179,17 +186,6 @@ def auto_crop_image(
     return cropped, box
 
 
-# Nhân chập 3x3 tăng độ nét tiêu chuẩn cho ảnh y khoa & chụp từ thiết bị
-SHARPEN_KERNEL = np.array(
-    [
-        [0, -1, 0],
-        [-1, 5, -1],
-        [0, -1, 0],
-    ],
-    dtype=np.float32,
-)
-
-
 def enhance_image_frame(
     frame: np.ndarray,
     alpha: float = 1.08,
@@ -198,24 +194,13 @@ def enhance_image_frame(
 ) -> np.ndarray:
     """
     Tăng sáng/tương phản và tăng độ nét cho khung hình BGR sau khi đã cắt viền đen.
-    Luôn gọi SAU bước cắt viền đen để việc cộng beta không làm sai lệch ngưỡng đen.
-
-    Args:
-        frame: Khung hình BGR đầu vào.
-        alpha: Hệ số tương phản (mặc định 1.08).
-        beta: Độ tăng sáng cộng thêm (mặc định +8).
-        sharpen: Bật bộ lọc tăng độ nét 3x3 (kernel [[0,-1,0],[-1,5,-1],[0,-1,0]]).
     """
     if frame is None or frame.size == 0:
         return frame
 
-    # 1. Tăng sáng & độ tương phản
     enhanced = cv2.convertScaleAbs(frame, alpha=float(alpha), beta=float(beta))
-
-    # 2. Tăng độ nét bằng tích chập 3x3
     if sharpen:
         enhanced = cv2.filter2D(enhanced, -1, SHARPEN_KERNEL)
-
     return enhanced
 
 
@@ -243,22 +228,13 @@ def build_ffmpeg_enhance_filters(
 
 def detect_video_crop_box(
     video_path: str,
-    threshold: int = 15,
+    threshold: int = 12,
+    trim: int = 6,
     sample_count: int = 24,
-    noise_ratio: float = 0.01,
 ) -> Optional[CropBox]:
     """
-    Lấy mẫu nhiều khung hình rải đều trong video để tìm vùng nội dung tổng hợp (union)
-    nhằm cắt sạch viền đen (letterbox/pillarbox) mà không cắt mất nội dung thật.
-
-    Args:
-        video_path: Đường dẫn file video tạm cần phân tích.
-        threshold: Ngưỡng độ sáng phân biệt viền đen.
-        sample_count: Số khung hình mẫu tối đa cần kiểm tra.
-        noise_ratio: Ngưỡng lọc nhiễu pixel trên mỗi hàng/cột.
-
-    Returns:
-        CropBox chuẩn kích thước chẵn cho FFmpeg, hoặc None nếu không cần cắt.
+    Lấy mẫu nhiều khung hình rải đều trong video, phát hiện vùng nội dung chính
+    bằng thuật toán Contour lớn nhất + Trim và lấy vùng hợp (union) để cắt sạch viền đen.
     """
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
@@ -272,11 +248,9 @@ def detect_video_crop_box(
         if orig_w <= 0 or orig_h <= 0:
             return None
 
-        # Xác định các chỉ số khung hình cần lấy mẫu rải đều trên toàn video
         if total_frames > 0:
             actual_samples = min(sample_count, total_frames)
-            indices = np.linspace(0, total_frames - 1, actual_samples, dtype=int)
-            indices = np.unique(indices)
+            indices = np.unique(np.linspace(0, total_frames - 1, actual_samples, dtype=int))
         else:
             indices = None
 
@@ -291,14 +265,13 @@ def detect_video_crop_box(
                 box = detect_frame_crop_box(
                     frame,
                     threshold=threshold,
-                    noise_ratio=noise_ratio,
+                    trim=trim,
                     min_border_px=0,
                     ensure_even=False,
                 )
                 if box is not None:
                     boxes.append(box)
         else:
-            # Dự phòng nếu container không báo tổng số frame: đọc tuần tự tối đa 150 frame
             step = 5
             idx = 0
             while len(boxes) < sample_count and idx < 300:
@@ -309,7 +282,7 @@ def detect_video_crop_box(
                     box = detect_frame_crop_box(
                         frame,
                         threshold=threshold,
-                        noise_ratio=noise_ratio,
+                        trim=trim,
                         min_border_px=0,
                         ensure_even=False,
                     )
@@ -318,11 +291,8 @@ def detect_video_crop_box(
                 idx += 1
 
         if not boxes:
-            # Video tối đen hoàn toàn -> không cắt
             return CropBox(0, 0, orig_w, orig_h, orig_w, orig_h)
 
-        # Lấy hợp (union) của tất cả các khung nội dung phát hiện được
-        # để đảm bảo không cắt lẹm vào các cảnh tối cục bộ ở một vài khung hình.
         min_x1 = min(b.x for b in boxes)
         min_y1 = min(b.y for b in boxes)
         max_x2 = max(b.x + b.width for b in boxes)
@@ -330,7 +300,6 @@ def detect_video_crop_box(
 
         x, y, w, h = _make_even_box(min_x1, min_y1, max_x2, max_y2, orig_w, orig_h)
 
-        # Chỉ áp dụng cắt nếu loại bỏ được ít nhất 4 pixel viền đen
         if (orig_w - w) < 4 and (orig_h - h) < 4:
             return CropBox(0, 0, orig_w, orig_h, orig_w, orig_h)
 

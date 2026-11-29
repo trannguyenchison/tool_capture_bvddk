@@ -264,7 +264,8 @@ class AVRecorder:
         target_fps: float = 30.0,
         audio_device: Optional[AudioDevice] = None,
         auto_crop: bool = True,
-        black_threshold: int = 15,
+        black_threshold: int = 12,
+        crop_trim: int = 6,
         enhance: bool = True,
         enhance_alpha: float = 1.08,
         enhance_beta: float = 8.0,
@@ -275,6 +276,7 @@ class AVRecorder:
         self.audio_device = audio_device
         self.auto_crop = auto_crop
         self.black_threshold = black_threshold
+        self.crop_trim = int(crop_trim)
         self.enhance = enhance
         self.enhance_alpha = float(enhance_alpha)
         self.enhance_beta = float(enhance_beta)
@@ -497,6 +499,7 @@ class AVRecorder:
                 crop_box = detect_video_crop_box(
                     self._temp_video_path,
                     threshold=self.black_threshold,
+                    trim=self.crop_trim,
                 )
 
             report("Đang ghép âm thanh & xuất file MP4 bằng FFmpeg...")

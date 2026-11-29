@@ -118,7 +118,11 @@ def format_hotkey_display(tk_sequence: str) -> str:
 
 
 def event_to_tk_sequence(event: Any) -> Optional[str]:
-    """Chuyển sự kiện bàn phím Tkinter thành chuỗi bind chuẩn."""
+    """
+    Chuyển sự kiện bàn phím Tkinter thành chuỗi bind chuẩn (vd: '<F2>', '<space>', '<Control-s>').
+    Lưu ý: Trên Windows Tkinter, bit 0x0008 là NumLock chứ không phải Alt — bỏ hoàn toàn Alt/Option
+    để đổi phím tắt (kể cả khi bật NumLock hoặc dùng bàn đạp USB) luôn nhận đúng 1 phím sạch.
+    """
     keysym = getattr(event, "keysym", "")
     if not keysym or keysym in MODIFIER_KEYSYMS:
         return None
@@ -128,14 +132,8 @@ def event_to_tk_sequence(event: Any) -> Optional[str]:
 
     if state & 0x0004:
         mods.append("Control")
-    if sys.platform == "darwin":
-        if state & 0x0008:
-            mods.append("Command")
-        if state & 0x0010:
-            mods.append("Option")
-    else:
-        if state & 0x0008 or state & 0x20000:
-            mods.append("Alt")
+    if sys.platform == "darwin" and (state & 0x0008):
+        mods.append("Command")
     if (state & 0x0001) and len(keysym) > 1:
         mods.append("Shift")
 
@@ -295,10 +293,15 @@ class AutoCropStudioApp(ctk.CTk):
         self.output_dir = str(self._settings.get("output_dir") or default_dir)
         Path(self.output_dir).mkdir(parents=True, exist_ok=True)
 
+        self._crop_trim: int = int(self._settings.get("crop_trim", 6))
         self._enhance_alpha: float = float(self._settings.get("enhance_alpha", 1.08))
         self._enhance_beta: float = float(self._settings.get("enhance_beta", 8.0))
 
-        self._snapshot_hotkey: str = str(self._settings.get("snapshot_hotkey") or "<F2>")
+        raw_hotkey = str(self._settings.get("snapshot_hotkey") or "<F2>")
+        # Tự động gỡ tiền tố Alt- nếu file settings.json cũ từng bị dính do NumLock trên Windows
+        self._snapshot_hotkey: str = raw_hotkey.replace("Alt-", "").replace("Option-", "")
+        if not self._snapshot_hotkey.startswith("<") or not self._snapshot_hotkey.endswith(">"):
+            self._snapshot_hotkey = "<F2>"
         self._bound_hotkey: Optional[str] = None
         self._capturing_hotkey: bool = False
         self._capture_bind_id: Optional[str] = None
@@ -374,6 +377,7 @@ class AutoCropStudioApp(ctk.CTk):
             "snapshot_hotkey": self._snapshot_hotkey,
             "auto_crop": bool(self.autocrop_var.get()),
             "black_threshold": int(round(self.threshold_slider.get())),
+            "crop_trim": self._crop_trim,
             "enhance_enabled": bool(self.enhance_var.get()),
             "enhance_alpha": self._enhance_alpha,
             "enhance_beta": self._enhance_beta,
@@ -628,7 +632,7 @@ class AutoCropStudioApp(ctk.CTk):
         crop_frame.grid_columnconfigure(0, weight=1)
 
         init_autocrop = bool(self._settings.get("auto_crop", True))
-        init_threshold = max(5, min(50, int(self._settings.get("black_threshold", 15))))
+        init_threshold = max(5, min(50, int(self._settings.get("black_threshold", 12))))
 
         self.autocrop_var = ctk.BooleanVar(value=init_autocrop)
         self.autocrop_switch = ctk.CTkSwitch(
@@ -739,13 +743,13 @@ class AutoCropStudioApp(ctk.CTk):
             text_color=BRAND_BLUE,
         ).grid(row=0, column=0, sticky="w", padx=(0, 8))
 
-        init_fmt = str(self._settings.get("img_format") or "PNG").upper()
-        if init_fmt not in ("PNG", "JPG"):
-            init_fmt = "PNG"
+        init_fmt = str(self._settings.get("img_format") or "JPG").upper()
+        if init_fmt not in ("JPG", "PNG"):
+            init_fmt = "JPG"
         self.img_format_var = ctk.StringVar(value=init_fmt)
         self.img_format_seg = ctk.CTkSegmentedButton(
             fmt_row,
-            values=["PNG", "JPG"],
+            values=["JPG", "PNG"],
             variable=self.img_format_var,
             fg_color=BRAND_BLUE_SOFT,
             selected_color=BRAND_BLUE,
@@ -1249,9 +1253,13 @@ class AutoCropStudioApp(ctk.CTk):
                 Path(self.output_dir).mkdir(parents=True, exist_ok=True)
                 notes: List[str] = []
 
-                # 1. Cắt viền đen TRƯỚC khi tăng sáng để không ảnh hưởng ngưỡng đen
+                # 1. Cắt viền đen TRƯỚC khi tăng sáng theo thuật toán Contour lớn nhất + Trim
                 if auto_crop_enabled:
-                    result_img, box = auto_crop_image(frame_copy, threshold=threshold)
+                    result_img, box = auto_crop_image(
+                        frame_copy,
+                        threshold=threshold,
+                        trim=self._crop_trim,
+                    )
                     if box.is_cropped:
                         notes.append(f"cắt {box.orig_width}x{box.orig_height}→{box.width}x{box.height}")
                     else:
@@ -1325,6 +1333,7 @@ class AutoCropStudioApp(ctk.CTk):
             audio_device=self._get_selected_audio_device(),
             auto_crop=self.autocrop_var.get(),
             black_threshold=int(round(self.threshold_slider.get())),
+            crop_trim=self._crop_trim,
             enhance=self.enhance_var.get(),
             enhance_alpha=self._enhance_alpha,
             enhance_beta=self._enhance_beta,
