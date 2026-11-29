@@ -79,11 +79,26 @@ ctk.set_appearance_mode("Light")
 ctk.set_default_color_theme("blue")
 
 
-def get_app_dir() -> Path:
-    """Thư mục lưu file cấu hình (cạnh file .exe khi đóng gói hoặc cạnh main.py)."""
+def get_settings_file() -> Path:
+    """
+    Đường dẫn file lưu cấu hình bền vững sau khi tắt/mở lại máy:
+    - Trên Windows: lưu tại %LOCALAPPDATA%\\TrungCang_Capture\\settings.json
+      (luôn có quyền ghi ngay cả khi đặt .exe trong Program Files hoặc chạy không cần quyền Admin).
+    - Trên macOS / Linux: lưu cạnh main.py (hoặc ~/Library/Application Support/TrungCang_Capture khi đóng gói).
+    """
+    if sys.platform.startswith("win"):
+        base = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
+        if base:
+            cfg_dir = Path(base) / "TrungCang_Capture"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            return cfg_dir / "settings.json"
+
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
+        cfg_dir = Path.home() / ".trungcang_capture"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        return cfg_dir / "settings.json"
+
+    return Path(__file__).resolve().parent / "settings.json"
 
 
 def resource_path(relative_path: str) -> Path:
@@ -95,7 +110,7 @@ def resource_path(relative_path: str) -> Path:
     return Path(__file__).resolve().parent / relative_path
 
 
-SETTINGS_FILE = get_app_dir() / "settings.json"
+SETTINGS_FILE = get_settings_file()
 
 RESOLUTION_PRESETS: Dict[str, Optional[Tuple[int, int]]] = {
     "Auto": None,
@@ -442,8 +457,12 @@ class AutoCropStudioApp(ctk.CTk):
             "color_saturation": round(cs.saturation, 2),
             "color_warmth": round(cs.warmth, 2),
             "img_format": self.img_format_var.get(),
+            "resolution": self.resolution_var.get(),
+            "camera_label": self.camera_selector.get(),
+            "mic_name": self.mic_selector.get(),
         }
         try:
+            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
             SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
@@ -780,7 +799,10 @@ class AutoCropStudioApp(ctk.CTk):
             text_color=BRAND_BLUE,
         ).grid(row=3, column=0, sticky="w", padx=12, pady=(2, 3))
 
-        self.resolution_var = ctk.StringVar(value="Auto")
+        init_res = str(self._settings.get("resolution") or "Auto")
+        if init_res not in RESOLUTION_PRESETS:
+            init_res = "Auto"
+        self.resolution_var = ctk.StringVar(value=init_res)
         self.resolution_seg = ctk.CTkSegmentedButton(
             self.sidebar,
             values=list(RESOLUTION_PRESETS.keys()),
@@ -1246,12 +1268,17 @@ class AutoCropStudioApp(ctk.CTk):
         self.refresh_btn.configure(state="normal")
 
         mic_names = [m.name for m in mics]
-        self.mic_selector.set_values(mic_names)
+        saved_mic = str(self._settings.get("mic_name") or "")
+        selected_mic = saved_mic if saved_mic in mic_names else (mic_names[0] if mic_names else None)
+        self.mic_selector.set_values(mic_names, selected=selected_mic)
 
         if cams:
             cam_labels = [c.label for c in cams]
-            self.camera_selector.set_values(cam_labels)
-            self._start_camera_stream_async(cams[0].index)
+            saved_cam = str(self._settings.get("camera_label") or "")
+            selected_cam = saved_cam if saved_cam in cam_labels else cam_labels[0]
+            self.camera_selector.set_values(cam_labels, selected=selected_cam)
+            chosen_idx = self._camera_label_to_index.get(selected_cam, cams[0].index)
+            self._start_camera_stream_async(chosen_idx)
             self._set_status(
                 f"Đã tìm thấy {len(cams)} camera và {max(0, len(mics) - 1)} micro. Sẵn sàng!"
             )
@@ -1270,15 +1297,18 @@ class AutoCropStudioApp(ctk.CTk):
         idx = self._camera_label_to_index.get(choice)
         if idx is None:
             return
+        self._save_settings()
         self._start_camera_stream_async(idx)
 
     def _on_mic_selected(self, choice: str) -> None:
         self.camera_selector.collapse()
+        self._save_settings()
         self._set_status(f"Đã chọn micro: {choice}")
 
     def _on_resolution_selected(self, choice: str) -> None:
         self.camera_selector.collapse()
         self.mic_selector.collapse()
+        self._save_settings()
         if self._selected_camera_idx is not None and self._recorder is None:
             self._set_status(f"Đang chuyển độ phân giải sang {choice}...")
             self._start_camera_stream_async(self._selected_camera_idx)
