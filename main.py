@@ -360,6 +360,7 @@ class AutoCropStudioApp(ctk.CTk):
 
         # Trạng thái bộ chỉnh màu thời gian thực
         self._color_lock = threading.Lock()
+        self._color_locked: bool = bool(self._settings.get("color_locked", False))
         self._color_settings = ColorSettings(
             brightness=float(self._settings.get("color_brightness", 0.0)),
             contrast=float(self._settings.get("color_contrast", 1.0)),
@@ -456,6 +457,7 @@ class AutoCropStudioApp(ctk.CTk):
             "color_contrast": round(cs.contrast, 2),
             "color_saturation": round(cs.saturation, 2),
             "color_warmth": round(cs.warmth, 2),
+            "color_locked": self._color_locked,
             "img_format": self.img_format_var.get(),
             "resolution": self.resolution_var.get(),
             "camera_label": self.camera_selector.get(),
@@ -631,6 +633,19 @@ class AutoCropStudioApp(ctk.CTk):
             text_color=BRAND_BLUE,
         ).grid(row=0, column=0, sticky="w")
 
+        self.lock_color_btn = ctk.CTkButton(
+            color_hdr,
+            text="🔓 Khóa màu",
+            width=102,
+            height=24,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=BRAND_BLUE,
+            hover_color=BRAND_BLUE_HOVER,
+            text_color="#FFFFFF",
+            command=self._toggle_color_lock,
+        )
+        self.lock_color_btn.grid(row=0, column=1, sticky="e", padx=(0, 6))
+
         self.reset_color_btn = ctk.CTkButton(
             color_hdr,
             text="↺ Mặc định",
@@ -644,7 +659,7 @@ class AutoCropStudioApp(ctk.CTk):
             border_color=BRAND_BLUE_BORDER,
             command=self._reset_color_settings,
         )
-        self.reset_color_btn.grid(row=0, column=1, sticky="e")
+        self.reset_color_btn.grid(row=0, column=2, sticky="e")
 
         cs = self._color_settings
 
@@ -735,6 +750,9 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.warmth_slider.set(cs.warmth)
         self.warmth_slider.grid(row=2, column=3, sticky="ew", padx=(8, 12), pady=(2, 10))
+
+        # Áp dụng trạng thái khóa/mở khóa đã lưu từ lần trước
+        self._apply_color_lock_ui()
 
         # === HÀNG 1 - CỘT PHẢI: BẢNG ĐIỀU KHIỂN ===
         self.sidebar = ctk.CTkFrame(
@@ -1074,9 +1092,57 @@ class AutoCropStudioApp(ctk.CTk):
         self._preview_box_size = (w, h)
 
     # ------------------------------------------------------------------
-    # ĐIỀU CHỈNH MÀU SẮC THỜI GIAN THỰC
+    # ĐIỀU CHỈNH MÀU SẮC THỜI GIAN THỰC & KHÓA CHỐNG NHẤN NHẦM
     # ------------------------------------------------------------------
+    def _apply_color_lock_ui(self) -> None:
+        """Khóa hoặc mở khóa toàn bộ 4 thanh chỉnh màu & nút Mặc định."""
+        locked = self._color_locked
+        state = "disabled" if locked else "normal"
+        prog_col = "#94A3B8" if locked else BRAND_GREEN
+        btn_col = "#64748B" if locked else BRAND_BLUE
+        lbl_col = TEXT_MUTED if locked else TEXT_DARK
+
+        for slider in (self.bright_slider, self.contrast_slider, self.sat_slider, self.warmth_slider):
+            slider.configure(state=state, progress_color=prog_col, button_color=btn_col)
+
+        for lbl in (self.bright_lbl, self.contrast_lbl, self.sat_lbl, self.warmth_lbl):
+            lbl.configure(text_color=lbl_col)
+
+        self.reset_color_btn.configure(state=state)
+
+        if locked:
+            self.lock_color_btn.configure(
+                text="🔒 Đã khóa",
+                fg_color="#D97706",
+                hover_color="#B45309",
+            )
+        else:
+            self.lock_color_btn.configure(
+                text="🔓 Khóa màu",
+                fg_color=BRAND_BLUE,
+                hover_color=BRAND_BLUE_HOVER,
+            )
+
+    def _toggle_color_lock(self) -> None:
+        if self._color_locked:
+            if not messagebox.askyesno(
+                "Mở khóa chỉnh màu",
+                "Bạn có chắc muốn mở khóa để điều chỉnh lại màu sắc không?",
+            ):
+                return
+            self._color_locked = False
+            self._apply_color_lock_ui()
+            self._save_settings()
+            self._set_status("Đã mở khóa thanh điều chỉnh màu sắc.")
+        else:
+            self._color_locked = True
+            self._apply_color_lock_ui()
+            self._save_settings()
+            self._set_status("Đã khóa thanh điều chỉnh màu sắc (chống nhấn nhầm).")
+
     def _on_color_slider_changed(self, _value: float = 0.0) -> None:
+        if self._color_locked:
+            return
         b = round(float(self.bright_slider.get()))
         c = round(float(self.contrast_slider.get()), 2)
         s = round(float(self.sat_slider.get()), 2)
@@ -1097,6 +1163,8 @@ class AutoCropStudioApp(ctk.CTk):
         self._save_settings()
 
     def _reset_color_settings(self) -> None:
+        if self._color_locked:
+            return
         self.bright_slider.set(0)
         self.contrast_slider.set(1.0)
         self.sat_slider.set(1.0)
