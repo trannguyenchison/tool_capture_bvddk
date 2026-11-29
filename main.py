@@ -1,12 +1,12 @@
 """
-Phần mềm Chụp ảnh & Quay video Y khoa (Tự động cắt viền đen)
+Phần mềm Chụp ảnh & Quay video Y khoa (Tự động cắt viền)
 Đơn vị: Phòng khám Đa khoa Trung Cang
 Hỗ trợ kỹ thuật: Mr. Sơn: 0973 003 173 - Mr. Thành: 0907 87 2255
 
 Tính năng:
 - Giao diện thương hiệu Xanh dương (#293585) & Xanh lá (#80C141) kèm Logo Trung Cang
 - Thanh điều chỉnh màu sắc thời gian thực (Độ sáng, Tương phản, Bão hòa, Tông Ấm/Lạnh)
-- Tự động cắt viền đen (Contour lớn nhất + Trim) & Tăng sáng/Tăng nét cho cả ảnh và video
+- Tự động cắt viền (Contour lớn nhất + Trim) & Tăng sáng/Tăng nét cho cả ảnh và video
 - Chụp ảnh: nhá sáng trắng toàn bộ cửa sổ + kêu bíp từ BIOS/hệ thống, chụp được cả lúc đang quay
 - Quay video liên tục: tự động cắt thành nhiều file nhỏ mỗi file 2 phút không gián đoạn
 """
@@ -126,17 +126,31 @@ MODIFIER_KEYSYMS = {
 }
 
 
-def play_bios_beep(tk_root: Optional[tk.Misc] = None) -> None:
+def play_capture_success_sound(tk_root: Optional[tk.Misc] = None) -> None:
     """
-    Phát tiếng bíp khi chụp ảnh trên luồng nền để không làm khựng giao diện:
-    - Windows: gọi `winsound.Beep(1800, 130)` (kêu bíp trực tiếp từ BIOS/PC Speaker).
-    - macOS: phát âm báo ngắn của hệ thống (hoặc bell).
-    - Linux: phát ký tự chuông hệ thống.
+    Phát âm thanh thông báo ("Okê") khi chụp và lưu ảnh thành công trên luồng nền:
+    - Ưu tiên phát file âm thanh `assets/capture_success.wav` (hoặc `.mp3`).
+    - Windows: dùng `winsound.PlaySound` với cờ `SND_FILENAME | SND_ASYNC | SND_NODEFAULT`
+      (nếu thiếu file hoặc lỗi thiết bị âm thanh sẽ fallback sang `winsound.Beep(1800, 130)`).
+    - macOS: dùng `afplay` phát file âm thanh trong `assets/`.
+    - Linux: dùng `paplay` hoặc `aplay` (nếu có), hoặc fallback chuông hệ thống.
     """
-    def _beep() -> None:
+    def _play() -> None:
+        wav_path = resource_path("assets/capture_success.wav")
+        mp3_path = resource_path("assets/capture_success.mp3")
         try:
             if sys.platform.startswith("win"):
                 import winsound  # type: ignore
+
+                if wav_path.is_file():
+                    try:
+                        winsound.PlaySound(
+                            str(wav_path),
+                            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                        )
+                        return
+                    except Exception:
+                        pass
 
                 try:
                     winsound.Beep(1800, 130)
@@ -145,15 +159,29 @@ def play_bios_beep(tk_root: Optional[tk.Misc] = None) -> None:
                     winsound.MessageBeep(winsound.MB_OK)
                     return
             elif sys.platform == "darwin":
-                sound_file = "/System/Library/Sounds/Ping.aiff"
-                if os.path.exists(sound_file):
-                    subprocess.run(
-                        ["afplay", sound_file],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=2,
-                    )
-                    return
+                for candidate in (wav_path, mp3_path, Path("/System/Library/Sounds/Ping.aiff")):
+                    if candidate.is_file():
+                        subprocess.run(
+                            ["afplay", str(candidate)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3,
+                        )
+                        return
+            else:
+                if wav_path.is_file():
+                    for player in ("paplay", "aplay"):
+                        try:
+                            subprocess.run(
+                                [player, str(wav_path)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=3,
+                                check=True,
+                            )
+                            return
+                        except Exception:
+                            continue
             sys.stdout.write("\a")
             sys.stdout.flush()
         except Exception:
@@ -163,7 +191,12 @@ def play_bios_beep(tk_root: Optional[tk.Misc] = None) -> None:
                 except Exception:
                     pass
 
-    threading.Thread(target=_beep, name="BeepThread", daemon=True).start()
+    threading.Thread(target=_play, name="CaptureSoundThread", daemon=True).start()
+
+
+def play_bios_beep(tk_root: Optional[tk.Misc] = None) -> None:
+    """Bí danh tương thích ngược để phát âm thanh chụp ảnh thành công."""
+    play_capture_success_sound(tk_root)
 
 
 def format_hotkey_display(tk_sequence: str) -> str:
@@ -514,7 +547,7 @@ class AutoCropStudioApp(ctk.CTk):
 
         ctk.CTkLabel(
             brand_text_frame,
-            text="  Hệ thống Chụp ảnh & Quay video • Tự động cắt viền đen  ",
+            text="  Hệ thống Chụp ảnh & Quay video • Tự động cắt viền  ",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#FFFFFF",
             fg_color=BRAND_GREEN,
@@ -851,7 +884,7 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.mic_selector.grid(row=6, column=0, sticky="ew", padx=12, pady=(0, 10))
 
-        # 4. Cài đặt Cắt viền đen + Tăng sáng/Tăng nét
+        # 4. Cài đặt Cắt viền + Tăng sáng/Tăng nét
         crop_frame = ctk.CTkFrame(
             self.sidebar,
             corner_radius=10,
@@ -868,7 +901,7 @@ class AutoCropStudioApp(ctk.CTk):
         self.autocrop_var = ctk.BooleanVar(value=init_autocrop)
         self.autocrop_switch = ctk.CTkSwitch(
             crop_frame,
-            text="Tự động cắt viền đen",
+            text="Tự động cắt viền",
             variable=self.autocrop_var,
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color=BRAND_GREEN_DARK,
@@ -1260,9 +1293,10 @@ class AutoCropStudioApp(ctk.CTk):
         except Exception:
             pass
 
-    def _trigger_full_flash_and_beep(self) -> None:
-        """Nhá sáng trắng toàn bộ cửa sổ ngay lập tức đồng thời phát tiếng bíp BIOS."""
-        play_bios_beep(self)
+    def _trigger_full_flash_and_beep(self, play_sound: bool = True) -> None:
+        """Nhá sáng trắng toàn bộ cửa sổ ngay lập tức (và phát âm báo nếu play_sound=True)."""
+        if play_sound:
+            play_capture_success_sound(self)
 
         if self._closing:
             return
@@ -1455,7 +1489,7 @@ class AutoCropStudioApp(ctk.CTk):
                     time.sleep(0.015)
                     continue
 
-                # Đẩy khung hình gốc (chưa chỉnh màu) vào bộ quay video để phát hiện viền đen chuẩn xác
+                # Đẩy khung hình gốc (chưa chỉnh màu) vào bộ quay video để phát hiện viền chuẩn xác
                 recorder = self._recorder
                 if recorder is not None and recorder.is_recording:
                     recorder.push_frame(frame)
@@ -1584,8 +1618,8 @@ class AutoCropStudioApp(ctk.CTk):
                 return
             frame_copy = self._latest_frame.copy()
 
-        # Nhá sáng trắng toàn màn hình app + kêu bíp BIOS ngay tức thì
-        self._trigger_full_flash_and_beep()
+        # Nhá sáng trắng toàn màn hình app ngay tức thì (âm thanh "Okê" sẽ phát khi lưu ảnh thành công)
+        self._trigger_full_flash_and_beep(play_sound=False)
 
         is_currently_recording = self._recorder is not None and self._recorder.is_recording
         if is_currently_recording:
@@ -1603,7 +1637,7 @@ class AutoCropStudioApp(ctk.CTk):
                 Path(self.output_dir).mkdir(parents=True, exist_ok=True)
                 notes: List[str] = []
 
-                # 1. Cắt viền đen TRƯỚC trên khung hình gốc (Contour lớn nhất + Trim)
+                # 1. Cắt viền TRƯỚC trên khung hình gốc (Contour lớn nhất + Trim)
                 if auto_crop_enabled:
                     result_img, box = auto_crop_image(
                         frame_copy,
@@ -1613,7 +1647,7 @@ class AutoCropStudioApp(ctk.CTk):
                     if box.is_cropped:
                         notes.append(f"cắt {box.orig_width}x{box.orig_height}→{box.width}x{box.height}")
                     else:
-                        notes.append("không viền đen")
+                        notes.append("không viền")
                 else:
                     result_img = frame_copy
 
@@ -1640,6 +1674,7 @@ class AutoCropStudioApp(ctk.CTk):
                 if not ok:
                     raise RuntimeError("Không thể nén dữ liệu ảnh.")
                 buf.tofile(out_path)
+                play_capture_success_sound(self)
 
                 fname = os.path.basename(out_path)
                 self._show_snapshot_toast(f"📸 Đã chụp: {fname} ({crop_note})")
@@ -1776,9 +1811,9 @@ class AutoCropStudioApp(ctk.CTk):
                     f"{result.crop_box.width}x{result.crop_box.height})"
                 )
             elif self.autocrop_var.get():
-                crop_info = "Không có viền đen thừa"
+                crop_info = "Không có viền thừa"
             else:
-                crop_info = "Tắt cắt viền đen"
+                crop_info = "Tắt cắt viền"
             self._set_status(
                 f"Xuất video thành công: {fname} | {result.duration_sec:.1f}s | {audio_info} | {crop_info}"
             )
