@@ -1,14 +1,14 @@
 """
 Phần mềm Chụp ảnh & Quay video Y khoa (Tự động cắt viền đen)
 Đơn vị: Phòng khám Đa khoa Trung Cang
-Phụ trách IT: Sơn Trần IT - 0973003173
+Hỗ trợ kỹ thuật: Mr. Sơn: 0973 003 173 - Mr. Thành: 0907 87 2255
 
 Tính năng:
-- Giao diện nhận diện thương hiệu Xanh dương (#293585) & Xanh lá (#80C141) theo logo Trung Cang
-- Chọn Camera laptop / Capture Card & Micro thu âm mượt mà (Inline Selector không bị đứng trên macOS)
-- Cấu hình phím tắt chụp ảnh (tự lưu vào settings.json) & chụp ảnh ngay trong lúc đang quay video
-- Tự động cắt viền đen cho cả ảnh và video bằng OpenCV/NumPy + FFmpeg
-- Tương thích sẵn để đóng gói thành file .exe chạy độc lập trên Windows (PyInstaller)
+- Giao diện thương hiệu Xanh dương (#293585) & Xanh lá (#80C141) kèm Logo Trung Cang
+- Thanh điều chỉnh màu sắc thời gian thực (Độ sáng, Tương phản, Bão hòa, Tông Ấm/Lạnh)
+- Tự động cắt viền đen (Contour lớn nhất + Trim) & Tăng sáng/Tăng nét cho cả ảnh và video
+- Chụp ảnh: nhá sáng trắng toàn bộ cửa sổ + kêu bíp từ BIOS/hệ thống, chụp được cả lúc đang quay
+- Quay video liên tục: tự động cắt thành nhiều file nhỏ mỗi file 2 phút không gián đoạn
 """
 
 from datetime import datetime
@@ -18,6 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -28,12 +29,18 @@ import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
-from autocrop import auto_crop_image, enhance_image_frame
+from autocrop import (
+    ColorSettings,
+    apply_color_adjustments,
+    auto_crop_image,
+    enhance_image_frame,
+)
 from recorder import (
     AVRecorder,
     AudioDevice,
     CameraDevice,
     RecordingResult,
+    SegmentResult,
     check_ffmpeg_available,
     list_cameras,
     list_microphones,
@@ -43,27 +50,30 @@ from recorder import (
 # ----------------------------------------------------------------------
 # BẢNG MÀU THƯƠNG HIỆU PHÒNG KHÁM ĐA KHOA TRUNG CANG (Lấy chuẩn từ Logo)
 # ----------------------------------------------------------------------
-BRAND_BLUE = "#293585"          # Xanh dương đậm logo TRUNG CANG
-BRAND_BLUE_HOVER = "#1E2868"    # Xanh dương đậm khi rê chuột
-BRAND_BLUE_MID = "#5E71A8"      # Xanh dương trung tính cho nút phụ
+BRAND_BLUE = "#293585"
+BRAND_BLUE_HOVER = "#1E2868"
+BRAND_BLUE_MID = "#5E71A8"
 BRAND_BLUE_MID_HOVER = "#495B91"
-BRAND_BLUE_SOFT = "#EEF3FB"     # Nền xanh dương rất nhạt
-BRAND_BLUE_BORDER = "#C7D6EE"   # Viền xanh dương nhẹ
+BRAND_BLUE_SOFT = "#EEF3FB"
+BRAND_BLUE_BORDER = "#C7D6EE"
 
-BRAND_GREEN = "#80C141"         # Xanh lá chủ đạo logo TRUNG CANG
-BRAND_GREEN_BTN = "#6EB332"     # Xanh lá đậm hơn 1 tông cho nút chữ trắng rõ nét
-BRAND_GREEN_HOVER = "#5A9826"   # Xanh lá khi rê chuột
-BRAND_GREEN_DARK = "#4A821C"    # Chữ xanh lá đậm dễ đọc trên nền sáng
-BRAND_GREEN_SOFT = "#F2FAE9"    # Nền xanh lá rất nhạt
-BRAND_GREEN_BORDER = "#BFE29C"  # Viền xanh lá nhẹ
+BRAND_GREEN = "#80C141"
+BRAND_GREEN_BTN = "#6EB332"
+BRAND_GREEN_HOVER = "#5A9826"
+BRAND_GREEN_DARK = "#4A821C"
+BRAND_GREEN_SOFT = "#F2FAE9"
+BRAND_GREEN_BORDER = "#BFE29C"
 
-APP_BG = "#EBF2FA"              # Nền tổng thể sạch sẽ kiểu y khoa
-CARD_BG = "#FFFFFF"             # Nền thẻ bảng điều khiển
+APP_BG = "#EBF2FA"
+CARD_BG = "#FFFFFF"
 TEXT_DARK = "#1E293B"
 TEXT_MUTED = "#64748B"
 
 CLINIC_NAME = "Phòng khám Đa khoa Trung Cang"
 IT_CONTACT = "Mr. Sơn: 0973 003 173 - Mr. Thành: 0907 87 2255"
+
+# Thời lượng cắt mỗi phân đoạn video liên tục (120 giây = 2 phút)
+VIDEO_SEGMENT_SECONDS = 120.0
 
 ctk.set_appearance_mode("Light")
 ctk.set_default_color_theme("blue")
@@ -101,8 +111,48 @@ MODIFIER_KEYSYMS = {
 }
 
 
+def play_bios_beep(tk_root: Optional[tk.Misc] = None) -> None:
+    """
+    Phát tiếng bíp khi chụp ảnh trên luồng nền để không làm khựng giao diện:
+    - Windows: gọi `winsound.Beep(1800, 130)` (kêu bíp trực tiếp từ BIOS/PC Speaker).
+    - macOS: phát âm báo ngắn của hệ thống (hoặc bell).
+    - Linux: phát ký tự chuông hệ thống.
+    """
+    def _beep() -> None:
+        try:
+            if sys.platform.startswith("win"):
+                import winsound  # type: ignore
+
+                try:
+                    winsound.Beep(1800, 130)
+                    return
+                except Exception:
+                    winsound.MessageBeep(winsound.MB_OK)
+                    return
+            elif sys.platform == "darwin":
+                sound_file = "/System/Library/Sounds/Ping.aiff"
+                if os.path.exists(sound_file):
+                    subprocess.run(
+                        ["afplay", sound_file],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2,
+                    )
+                    return
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+        except Exception:
+            if tk_root is not None:
+                try:
+                    tk_root.after(0, tk_root.bell)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_beep, name="BeepThread", daemon=True).start()
+
+
 def format_hotkey_display(tk_sequence: str) -> str:
-    """Chuyển chuỗi phím tắt Tkinter (vd: '<Command-s>', '<F2>', '<space>') sang tên dễ đọc."""
+    """Chuyển chuỗi phím tắt Tkinter sang tên dễ đọc."""
     seq = tk_sequence.strip("<>")
     parts = seq.split("-")
     name_map = {
@@ -120,8 +170,7 @@ def format_hotkey_display(tk_sequence: str) -> str:
 def event_to_tk_sequence(event: Any) -> Optional[str]:
     """
     Chuyển sự kiện bàn phím Tkinter thành chuỗi bind chuẩn (vd: '<F2>', '<space>', '<Control-s>').
-    Lưu ý: Trên Windows Tkinter, bit 0x0008 là NumLock chứ không phải Alt — bỏ hoàn toàn Alt/Option
-    để đổi phím tắt (kể cả khi bật NumLock hoặc dùng bàn đạp USB) luôn nhận đúng 1 phím sạch.
+    Bỏ hoàn toàn cờ Alt/Option để không bị dính Alt+ khi bật NumLock trên Windows.
     """
     keysym = getattr(event, "keysym", "")
     if not keysym or keysym in MODIFIER_KEYSYMS:
@@ -144,10 +193,7 @@ def event_to_tk_sequence(event: Any) -> Optional[str]:
 
 
 class InlineSelector(ctk.CTkFrame):
-    """
-    Bộ chọn danh sách thả xuống ngay trong cửa sổ (Inline Dropdown).
-    Khắc phục triệt để lỗi treo/đứng giao diện của `tk.Menu` / `CTkOptionMenu` trên macOS.
-    """
+    """Bộ chọn danh sách thả xuống ngay trong cửa sổ (mượt trên cả macOS và Windows)."""
 
     def __init__(
         self,
@@ -278,8 +324,8 @@ class AutoCropStudioApp(ctk.CTk):
         super().__init__()
 
         self.title(f"{CLINIC_NAME} — Auto-Crop Capture Studio")
-        self.geometry("1260x810")
-        self.minsize(1000, 700)
+        self.geometry("1280x840")
+        self.minsize(1020, 720)
         self.configure(fg_color=APP_BG)
 
         self._closing: bool = False
@@ -297,8 +343,16 @@ class AutoCropStudioApp(ctk.CTk):
         self._enhance_alpha: float = float(self._settings.get("enhance_alpha", 1.08))
         self._enhance_beta: float = float(self._settings.get("enhance_beta", 8.0))
 
+        # Trạng thái bộ chỉnh màu thời gian thực
+        self._color_lock = threading.Lock()
+        self._color_settings = ColorSettings(
+            brightness=float(self._settings.get("color_brightness", 0.0)),
+            contrast=float(self._settings.get("color_contrast", 1.0)),
+            saturation=float(self._settings.get("color_saturation", 1.0)),
+            warmth=float(self._settings.get("color_warmth", 0.0)),
+        )
+
         raw_hotkey = str(self._settings.get("snapshot_hotkey") or "<F2>")
-        # Tự động gỡ tiền tố Alt- nếu file settings.json cũ từng bị dính do NumLock trên Windows
         self._snapshot_hotkey: str = raw_hotkey.replace("Alt-", "").replace("Option-", "")
         if not self._snapshot_hotkey.startswith("<") or not self._snapshot_hotkey.endswith(">"):
             self._snapshot_hotkey = "<F2>"
@@ -313,12 +367,12 @@ class AutoCropStudioApp(ctk.CTk):
         self._camera_stop_event = threading.Event()
         self._cap: Optional[cv2.VideoCapture] = None
 
-        # Bộ đệm khung hình gốc & khung hình preview đã resize sẵn ở luồng nền
+        # Bộ đệm khung hình gốc & khung hình preview đã resize + chỉnh màu ở luồng nền
         self._frame_lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_preview_rgb: Optional[np.ndarray] = None
         self._preview_dirty: bool = False
-        self._preview_box_size: Tuple[int, int] = (840, 580)
+        self._preview_box_size: Tuple[int, int] = (860, 520)
         self._preview_photo: Optional[ImageTk.PhotoImage] = None
         self._current_fps: float = 30.0
 
@@ -372,6 +426,8 @@ class AutoCropStudioApp(ctk.CTk):
         return {}
 
     def _save_settings(self) -> None:
+        with self._color_lock:
+            cs = self._color_settings
         data = {
             "output_dir": self.output_dir,
             "snapshot_hotkey": self._snapshot_hotkey,
@@ -381,6 +437,10 @@ class AutoCropStudioApp(ctk.CTk):
             "enhance_enabled": bool(self.enhance_var.get()),
             "enhance_alpha": self._enhance_alpha,
             "enhance_beta": self._enhance_beta,
+            "color_brightness": round(cs.brightness, 2),
+            "color_contrast": round(cs.contrast, 2),
+            "color_saturation": round(cs.saturation, 2),
+            "color_warmth": round(cs.warmth, 2),
             "img_format": self.img_format_var.get(),
         }
         try:
@@ -389,7 +449,7 @@ class AutoCropStudioApp(ctk.CTk):
             pass
 
     # ------------------------------------------------------------------
-    # XÂY DỰNG GIAO DIỆN THƯƠNG HIỆU TRUNG CANG (XANH DƯƠNG & XANH LÁ)
+    # XÂY DỰNG GIAO DIỆN
     # ------------------------------------------------------------------
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -409,7 +469,6 @@ class AutoCropStudioApp(ctk.CTk):
         header_wrapper.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(12, 8))
         header_wrapper.grid_columnconfigure(1, weight=1)
 
-        # Logo Trung Cang bên trái
         logo_path = resource_path("assets/logo.png")
         if logo_path.is_file():
             try:
@@ -422,7 +481,6 @@ class AutoCropStudioApp(ctk.CTk):
             except Exception:
                 pass
 
-        # Tên phòng khám & tên hệ thống
         brand_text_frame = ctk.CTkFrame(header_wrapper, fg_color="transparent")
         brand_text_frame.grid(row=0, column=1, sticky="w", pady=(8, 6))
 
@@ -443,7 +501,6 @@ class AutoCropStudioApp(ctk.CTk):
             height=22,
         ).grid(row=1, column=0, sticky="w", pady=(3, 0))
 
-        # Khối thông tin hỗ trợ kỹ thuật bên phải
         it_card = ctk.CTkFrame(
             header_wrapper,
             corner_radius=10,
@@ -467,24 +524,30 @@ class AutoCropStudioApp(ctk.CTk):
             text_color=BRAND_GREEN_DARK,
         ).grid(row=1, column=0, sticky="e", padx=12, pady=(1, 6))
 
-        # Đường kẻ điểm nhấn xanh lá phía dưới header
         accent_bar = ctk.CTkFrame(header_wrapper, height=3, fg_color=BRAND_GREEN, corner_radius=2)
         accent_bar.grid(row=1, column=0, columnspan=3, sticky="ew", padx=10, pady=(0, 4))
 
-        # === HÀNG 1 - TRÁI: KHUNG LIVE PREVIEW ===
+        # === HÀNG 1 - CỘT TRÁI: LIVE PREVIEW + THANH ĐIỀU CHỈNH MÀU SẮC ===
+        left_column = ctk.CTkFrame(self, fg_color="transparent")
+        left_column.grid(row=1, column=0, sticky="nsew", padx=(14, 8), pady=(0, 8))
+        left_column.grid_columnconfigure(0, weight=1)
+        left_column.grid_rowconfigure(0, weight=1)
+        left_column.grid_rowconfigure(1, weight=0)
+
+        # Khung Live Preview
         self.preview_container = ctk.CTkFrame(
-            self,
+            left_column,
             corner_radius=12,
             fg_color="#141C3A",
             border_width=2,
             border_color=BRAND_BLUE,
         )
-        self.preview_container.grid(row=1, column=0, sticky="nsew", padx=(14, 8), pady=(0, 8))
+        self.preview_container.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
         self.preview_container.grid_rowconfigure(1, weight=1)
         self.preview_container.grid_columnconfigure(0, weight=1)
 
         top_bar = ctk.CTkFrame(self.preview_container, fg_color="transparent")
-        top_bar.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        top_bar.grid(row=0, column=0, sticky="ew", padx=14, pady=(8, 4))
         top_bar.grid_columnconfigure(1, weight=1)
 
         self.live_badge = ctk.CTkLabel(
@@ -526,7 +589,135 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.preview_label.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
 
-        # === HÀNG 1 - PHẢI: BẢNG ĐIỀU KHIỂN ===
+        # Thanh điều chỉnh màu sắc (hiển thị trực tiếp dưới khung Live Preview)
+        color_card = ctk.CTkFrame(
+            left_column,
+            corner_radius=12,
+            fg_color=CARD_BG,
+            border_width=1,
+            border_color=BRAND_BLUE_BORDER,
+        )
+        color_card.grid(row=1, column=0, sticky="ew")
+        for col_i in range(4):
+            color_card.grid_columnconfigure(col_i, weight=1)
+
+        color_hdr = ctk.CTkFrame(color_card, fg_color="transparent")
+        color_hdr.grid(row=0, column=0, columnspan=4, sticky="ew", padx=12, pady=(8, 2))
+        color_hdr.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            color_hdr,
+            text="🎨 Điều chỉnh màu sắc trực tiếp (Áp dụng cho xem trước, ảnh chụp & video)",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=BRAND_BLUE,
+        ).grid(row=0, column=0, sticky="w")
+
+        self.reset_color_btn = ctk.CTkButton(
+            color_hdr,
+            text="↺ Mặc định",
+            width=84,
+            height=24,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=BRAND_BLUE_SOFT,
+            hover_color="#D9E5F8",
+            text_color=BRAND_BLUE,
+            border_width=1,
+            border_color=BRAND_BLUE_BORDER,
+            command=self._reset_color_settings,
+        )
+        self.reset_color_btn.grid(row=0, column=1, sticky="e")
+
+        cs = self._color_settings
+
+        # 1. Độ sáng
+        self.bright_lbl = ctk.CTkLabel(
+            color_card,
+            text=f"Độ sáng: {cs.brightness:+.0f}",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=TEXT_DARK,
+        )
+        self.bright_lbl.grid(row=1, column=0, sticky="w", padx=(12, 8), pady=(2, 0))
+        self.bright_slider = ctk.CTkSlider(
+            color_card,
+            from_=-50,
+            to=50,
+            number_of_steps=100,
+            fg_color=BRAND_BLUE_SOFT,
+            progress_color=BRAND_GREEN,
+            button_color=BRAND_BLUE,
+            button_hover_color=BRAND_BLUE_HOVER,
+            command=self._on_color_slider_changed,
+        )
+        self.bright_slider.set(cs.brightness)
+        self.bright_slider.grid(row=2, column=0, sticky="ew", padx=(12, 8), pady=(2, 10))
+
+        # 2. Tương phản
+        self.contrast_lbl = ctk.CTkLabel(
+            color_card,
+            text=f"Tương phản: {cs.contrast:.2f}",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=TEXT_DARK,
+        )
+        self.contrast_lbl.grid(row=1, column=1, sticky="w", padx=8, pady=(2, 0))
+        self.contrast_slider = ctk.CTkSlider(
+            color_card,
+            from_=0.50,
+            to=1.80,
+            number_of_steps=130,
+            fg_color=BRAND_BLUE_SOFT,
+            progress_color=BRAND_GREEN,
+            button_color=BRAND_BLUE,
+            button_hover_color=BRAND_BLUE_HOVER,
+            command=self._on_color_slider_changed,
+        )
+        self.contrast_slider.set(cs.contrast)
+        self.contrast_slider.grid(row=2, column=1, sticky="ew", padx=8, pady=(2, 10))
+
+        # 3. Độ bão hòa màu
+        self.sat_lbl = ctk.CTkLabel(
+            color_card,
+            text=f"Bão hòa màu: {cs.saturation:.2f}",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=TEXT_DARK,
+        )
+        self.sat_lbl.grid(row=1, column=2, sticky="w", padx=8, pady=(2, 0))
+        self.sat_slider = ctk.CTkSlider(
+            color_card,
+            from_=0.00,
+            to=2.00,
+            number_of_steps=200,
+            fg_color=BRAND_BLUE_SOFT,
+            progress_color=BRAND_GREEN,
+            button_color=BRAND_BLUE,
+            button_hover_color=BRAND_BLUE_HOVER,
+            command=self._on_color_slider_changed,
+        )
+        self.sat_slider.set(cs.saturation)
+        self.sat_slider.grid(row=2, column=2, sticky="ew", padx=8, pady=(2, 10))
+
+        # 4. Tông màu (Ấm / Lạnh)
+        self.warmth_lbl = ctk.CTkLabel(
+            color_card,
+            text=f"Tông Đỏ/Xanh: {cs.warmth:+.0f}",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=TEXT_DARK,
+        )
+        self.warmth_lbl.grid(row=1, column=3, sticky="w", padx=(8, 12), pady=(2, 0))
+        self.warmth_slider = ctk.CTkSlider(
+            color_card,
+            from_=-30,
+            to=30,
+            number_of_steps=60,
+            fg_color=BRAND_BLUE_SOFT,
+            progress_color=BRAND_GREEN,
+            button_color=BRAND_BLUE,
+            button_hover_color=BRAND_BLUE_HOVER,
+            command=self._on_color_slider_changed,
+        )
+        self.warmth_slider.set(cs.warmth)
+        self.warmth_slider.grid(row=2, column=3, sticky="ew", padx=(8, 12), pady=(2, 10))
+
+        # === HÀNG 1 - CỘT PHẢI: BẢNG ĐIỀU KHIỂN ===
         self.sidebar = ctk.CTkFrame(
             self,
             width=344,
@@ -620,7 +811,7 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.mic_selector.grid(row=6, column=0, sticky="ew", padx=12, pady=(0, 10))
 
-        # 4. Cài đặt Tự động cắt viền đen (Tông xanh lá nhẹ)
+        # 4. Cài đặt Cắt viền đen + Tăng sáng/Tăng nét
         crop_frame = ctk.CTkFrame(
             self.sidebar,
             corner_radius=10,
@@ -685,7 +876,7 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.enhance_switch.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 8))
 
-        # 5. Phím tắt chụp ảnh (Tông xanh dương nhẹ)
+        # 5. Phím tắt chụp ảnh
         hotkey_frame = ctk.CTkFrame(
             self.sidebar,
             corner_radius=10,
@@ -789,7 +980,7 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.choose_dir_btn.grid(row=0, column=1)
 
-        # 6. Nút Chụp ảnh (Xanh lá Trung Cang) & Nút Quay video (Xanh dương Trung Cang -> Đỏ khi đang quay)
+        # 6. Nút Chụp ảnh & Nút Quay video (tự động tách file mỗi 2 phút)
         self.snapshot_btn = ctk.CTkButton(
             self.sidebar,
             text=f"📷 Chụp ảnh [{format_hotkey_display(self._snapshot_hotkey)}]",
@@ -804,9 +995,9 @@ class AutoCropStudioApp(ctk.CTk):
 
         self.record_btn = ctk.CTkButton(
             self.sidebar,
-            text="⏺ Bắt đầu quay (Record)",
+            text="⏺ Bắt đầu quay (Tách 2 phút/file)",
             height=46,
-            font=ctk.CTkFont(size=15, weight="bold"),
+            font=ctk.CTkFont(size=14, weight="bold"),
             fg_color=BRAND_BLUE,
             hover_color=BRAND_BLUE_HOVER,
             text_color="#FFFFFF",
@@ -846,6 +1037,9 @@ class AutoCropStudioApp(ctk.CTk):
             anchor="e",
         ).grid(row=0, column=1, sticky="e", padx=(10, 14), pady=6)
 
+        # Lớp phủ nhá sáng trắng toàn bộ cửa sổ khi chụp ảnh (ẩn mặc định)
+        self._flash_overlay = tk.Frame(self, bg="#FFFFFF")
+
     @staticmethod
     def _short_path(path: str, max_len: int = 32) -> str:
         if len(path) <= max_len:
@@ -853,9 +1047,44 @@ class AutoCropStudioApp(ctk.CTk):
         return "…" + path[-(max_len - 1) :]
 
     def _on_preview_resize(self, event: Any) -> None:
-        w = max(320, int(getattr(event, "width", 840)) - 12)
-        h = max(240, int(getattr(event, "height", 580)) - 12)
+        w = max(320, int(getattr(event, "width", 860)) - 12)
+        h = max(240, int(getattr(event, "height", 520)) - 12)
         self._preview_box_size = (w, h)
+
+    # ------------------------------------------------------------------
+    # ĐIỀU CHỈNH MÀU SẮC THỜI GIAN THỰC
+    # ------------------------------------------------------------------
+    def _on_color_slider_changed(self, _value: float = 0.0) -> None:
+        b = round(float(self.bright_slider.get()))
+        c = round(float(self.contrast_slider.get()), 2)
+        s = round(float(self.sat_slider.get()), 2)
+        w = round(float(self.warmth_slider.get()))
+
+        self.bright_lbl.configure(text=f"Độ sáng: {b:+.0f}")
+        self.contrast_lbl.configure(text=f"Tương phản: {c:.2f}")
+        self.sat_lbl.configure(text=f"Bão hòa màu: {s:.2f}")
+        self.warmth_lbl.configure(text=f"Tông Đỏ/Xanh: {w:+.0f}")
+
+        with self._color_lock:
+            self._color_settings = ColorSettings(
+                brightness=float(b),
+                contrast=float(c),
+                saturation=float(s),
+                warmth=float(w),
+            )
+        self._save_settings()
+
+    def _reset_color_settings(self) -> None:
+        self.bright_slider.set(0)
+        self.contrast_slider.set(1.0)
+        self.sat_slider.set(1.0)
+        self.warmth_slider.set(0)
+        self._on_color_slider_changed()
+        self._set_status("Đã đặt lại màu sắc về mặc định.")
+
+    def _get_color_settings(self) -> ColorSettings:
+        with self._color_lock:
+            return self._color_settings
 
     # ------------------------------------------------------------------
     # CẤU HÌNH PHÍM TẮT CHỤP ẢNH
@@ -931,7 +1160,7 @@ class AutoCropStudioApp(ctk.CTk):
         return "break"
 
     # ------------------------------------------------------------------
-    # QUẢN LÝ THIẾT BỊ & LUỒNG CAMERA (HOÀN TOÀN BẤT ĐỒNG BỘ)
+    # QUẢN LÝ THIẾT BỊ & LUỒNG CAMERA
     # ------------------------------------------------------------------
     def _set_status(self, message: str) -> None:
         if self._closing:
@@ -941,20 +1170,37 @@ class AutoCropStudioApp(ctk.CTk):
         except Exception:
             pass
 
-    def _show_snapshot_feedback(self, message: str) -> None:
+    def _trigger_full_flash_and_beep(self) -> None:
+        """Nhá sáng trắng toàn bộ cửa sổ ngay lập tức đồng thời phát tiếng bíp BIOS."""
+        play_bios_beep(self)
+
+        if self._closing:
+            return
+
+        # Phủ trắng toàn bộ cửa sổ 140ms để dễ nhìn thấy ngay cả khi đứng xa màn hình
+        self._flash_overlay.place(relx=0.0, rely=0.0, relwidth=1.0, relheight=1.0)
+        self._flash_overlay.lift()
+        self.update_idletasks()
+
+        if self._flash_after_id is not None:
+            try:
+                self.after_cancel(self._flash_after_id)
+            except Exception:
+                pass
+
+        def _hide_flash() -> None:
+            if not self._closing:
+                self._flash_overlay.place_forget()
+
+        self._flash_after_id = self.after(140, _hide_flash)
+
+    def _show_snapshot_toast(self, message: str) -> None:
         if self._closing:
             return
 
         def _apply() -> None:
             if self._closing:
                 return
-            self.preview_container.configure(border_color=BRAND_GREEN)
-            if self._flash_after_id is not None:
-                self.after_cancel(self._flash_after_id)
-            self._flash_after_id = self.after(
-                180, lambda: None if self._closing else self.preview_container.configure(border_color=BRAND_BLUE)
-            )
-
             self.snapshot_toast_label.configure(text=message)
             if self._toast_clear_after_id is not None:
                 self.after_cancel(self._toast_clear_after_id)
@@ -1014,7 +1260,7 @@ class AutoCropStudioApp(ctk.CTk):
             self.preview_label.configure(
                 image="",
                 text="Không tìm thấy Camera Laptop hoặc Capture Card.\n"
-                     "Trên macOS: kiểm tra System Settings → Privacy & Security → Camera.",
+                     "Kiểm tra kết nối và quyền truy cập Camera rồi bấm Quét lại.",
             )
             self.stream_info_label.configure(text="Không có tín hiệu")
             self._set_status("Không tìm thấy camera nào. Hãy kiểm tra quyền Camera rồi bấm Quét lại.")
@@ -1090,9 +1336,7 @@ class AutoCropStudioApp(ctk.CTk):
     ) -> None:
         cap = open_camera_capture(camera_index)
         if not cap.isOpened():
-            self._set_status(
-                f"Không thể mở Camera [{camera_index}]. Kiểm tra quyền truy cập Camera."
-            )
+            self._set_status(f"Không thể mở Camera [{camera_index}]. Kiểm tra quyền truy cập Camera.")
             return
 
         if resolution is not None:
@@ -1113,16 +1357,23 @@ class AutoCropStudioApp(ctk.CTk):
                     time.sleep(0.015)
                     continue
 
+                # Đẩy khung hình gốc (chưa chỉnh màu) vào bộ quay video để phát hiện viền đen chuẩn xác
                 recorder = self._recorder
                 if recorder is not None and recorder.is_recording:
                     recorder.push_frame(frame)
 
+                # Resize + áp dụng bộ chỉnh màu ngay ở luồng nền cho Live Preview mượt mà
                 box_w, box_h = self._preview_box_size
                 orig_h, orig_w = frame.shape[:2]
                 scale = min(box_w / orig_w, box_h / orig_h)
                 disp_w = max(1, int(orig_w * scale))
                 disp_h = max(1, int(orig_h * scale))
                 small_bgr = cv2.resize(frame, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
+
+                color_cfg = self._get_color_settings()
+                if not color_cfg.is_neutral:
+                    small_bgr = apply_color_adjustments(small_bgr, color_cfg)
+
                 small_rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
 
                 with self._frame_lock:
@@ -1173,9 +1424,10 @@ class AutoCropStudioApp(ctk.CTk):
             sec = int(self._recorder.elapsed_seconds)
             hh, rem = divmod(sec, 3600)
             mm, ss = divmod(rem, 60)
+            part_no = self._recorder.current_part
             snap_suffix = f"  |  📸 {self._rec_snapshot_count} ảnh" if self._rec_snapshot_count > 0 else ""
             self.live_badge.configure(
-                text=f"● ĐANG QUAY  {hh:02d}:{mm:02d}:{ss:02d}{snap_suffix}",
+                text=f"● ĐANG QUAY  {hh:02d}:{mm:02d}:{ss:02d} (Phần {part_no}){snap_suffix}",
                 text_color="#F87171",
             )
         elif self._is_processing:
@@ -1186,7 +1438,7 @@ class AutoCropStudioApp(ctk.CTk):
         self._preview_after_id = self.after(45, self._update_preview_loop)
 
     # ------------------------------------------------------------------
-    # CHỌN THƯ MỤC, CHỤP ẢNH (CẢ KHI ĐANG QUAY) & QUAY VIDEO
+    # CHỌN THƯ MỤC, CHỤP ẢNH (NHÁ SÁNG + BÍP BIOS) & QUAY VIDEO 2 PHÚT/FILE
     # ------------------------------------------------------------------
     def _choose_output_dir(self) -> None:
         chosen = filedialog.askdirectory(initialdir=self.output_dir, title="Chọn thư mục lưu file")
@@ -1204,11 +1456,7 @@ class AutoCropStudioApp(ctk.CTk):
         return None
 
     def _next_snapshot_path(self, ext: str) -> str:
-        """
-        Tạo tên file ảnh chụp theo định dạng: snapshot_<YYYYMMDD>_<STT tăng dần>.<ext>
-        Ví dụ: snapshot_20261129_001.png, snapshot_20261129_002.png...
-        An toàn đa luồng (không bao giờ trùng tên ngay cả khi bấm chụp liên tiếp).
-        """
+        """Tạo tên file ảnh: snapshot_<YYYYMMDD>_<STT tăng dần>.<ext>"""
         date_str = datetime.now().strftime("%Y%m%d")
         key = (self.output_dir, date_str)
         pattern = re.compile(rf"^snapshot_{date_str}_(\d+)\.[^.]+$", re.IGNORECASE)
@@ -1238,12 +1486,16 @@ class AutoCropStudioApp(ctk.CTk):
                 return
             frame_copy = self._latest_frame.copy()
 
+        # Nhá sáng trắng toàn màn hình app + kêu bíp BIOS ngay tức thì
+        self._trigger_full_flash_and_beep()
+
         is_currently_recording = self._recorder is not None and self._recorder.is_recording
         if is_currently_recording:
             self._rec_snapshot_count += 1
 
         auto_crop_enabled = self.autocrop_var.get()
         enhance_enabled = self.enhance_var.get()
+        color_cfg = self._get_color_settings()
         threshold = int(round(self.threshold_slider.get()))
         ext = self.img_format_var.get().lower()
         out_path = self._next_snapshot_path(ext)
@@ -1253,7 +1505,7 @@ class AutoCropStudioApp(ctk.CTk):
                 Path(self.output_dir).mkdir(parents=True, exist_ok=True)
                 notes: List[str] = []
 
-                # 1. Cắt viền đen TRƯỚC khi tăng sáng theo thuật toán Contour lớn nhất + Trim
+                # 1. Cắt viền đen TRƯỚC trên khung hình gốc (Contour lớn nhất + Trim)
                 if auto_crop_enabled:
                     result_img, box = auto_crop_image(
                         frame_copy,
@@ -1267,7 +1519,12 @@ class AutoCropStudioApp(ctk.CTk):
                 else:
                     result_img = frame_copy
 
-                # 2. Tăng sáng/tương phản & tăng độ nét
+                # 2. Áp dụng chỉnh màu theo thanh trượt
+                if not color_cfg.is_neutral:
+                    result_img = apply_color_adjustments(result_img, color_cfg)
+                    notes.append("chỉnh màu")
+
+                # 3. Tăng sáng/tương phản & tăng độ nét
                 if enhance_enabled:
                     result_img = enhance_image_frame(
                         result_img,
@@ -1275,7 +1532,7 @@ class AutoCropStudioApp(ctk.CTk):
                         beta=self._enhance_beta,
                         sharpen=True,
                     )
-                    notes.append("đã tăng nét/sáng")
+                    notes.append("tăng nét/sáng")
 
                 crop_note = ", ".join(notes) if notes else "nguyên bản"
 
@@ -1287,7 +1544,7 @@ class AutoCropStudioApp(ctk.CTk):
                 buf.tofile(out_path)
 
                 fname = os.path.basename(out_path)
-                self._show_snapshot_feedback(f"📸 Đã chụp: {fname} ({crop_note})")
+                self._show_snapshot_toast(f"📸 Đã chụp: {fname} ({crop_note})")
                 if is_currently_recording:
                     self._set_status(f"Đang quay video • Đã chụp ảnh: {fname} ({crop_note})")
                 else:
@@ -1306,6 +1563,13 @@ class AutoCropStudioApp(ctk.CTk):
             self._start_recording()
         else:
             self._stop_recording()
+
+    def _on_segment_saved_background(self, seg: SegmentResult) -> None:
+        """Thông báo khi 1 file phân đoạn 2 phút đã được lưu xong trong lúc vẫn đang quay tiếp."""
+        fname = os.path.basename(seg.output_path)
+        self._set_status(
+            f"Đã tự động lưu xong Phần {seg.part_number} ({fname}, {seg.duration_sec:.0f}s) • Đang tiếp tục quay..."
+        )
 
     def _start_recording(self) -> None:
         with self._frame_lock:
@@ -1337,6 +1601,9 @@ class AutoCropStudioApp(ctk.CTk):
             enhance=self.enhance_var.get(),
             enhance_alpha=self._enhance_alpha,
             enhance_beta=self._enhance_beta,
+            color_settings=self._get_color_settings(),
+            segment_seconds=VIDEO_SEGMENT_SECONDS,
+            on_segment_saved=self._on_segment_saved_background,
         )
 
         try:
@@ -1355,7 +1622,7 @@ class AutoCropStudioApp(ctk.CTk):
         )
         hotkey_text = format_hotkey_display(self._snapshot_hotkey)
         self._set_status(
-            f"Đang quay video ({w}x{h} @ {target_fps:.0f} FPS) — Nhấn [{hotkey_text}] hoặc nút Chụp ảnh để chụp ngay!"
+            f"Đang quay ({w}x{h} @ {target_fps:.0f} FPS, tự tách mỗi 2 phút) — Nhấn [{hotkey_text}] để chụp ảnh!"
         )
 
     def _stop_recording(self) -> None:
@@ -1388,33 +1655,41 @@ class AutoCropStudioApp(ctk.CTk):
         self._is_processing = False
         self._set_controls_locked(recording=False)
         self.record_btn.configure(
-            text="⏺ Bắt đầu quay (Record)",
+            text="⏺ Bắt đầu quay (Tách 2 phút/file)",
             state="normal",
             fg_color=BRAND_BLUE,
             hover_color=BRAND_BLUE_HOVER,
         )
 
-        if result.crop_box is not None and result.crop_box.is_cropped:
-            crop_info = (
-                f"Đã cắt viền đen ({result.crop_box.orig_width}x{result.crop_box.orig_height} → "
-                f"{result.crop_box.width}x{result.crop_box.height})"
-            )
-        elif self.autocrop_var.get():
-            crop_info = "Không phát hiện viền đen thừa"
-        else:
-            crop_info = "Tắt cắt viền đen"
-
         audio_info = "Có âm thanh" if result.had_audio else "Không âm thanh"
-        self._set_status(
-            f"Xuất video thành công: {os.path.basename(result.output_path)} | "
-            f"{result.duration_sec:.1f}s | {audio_info} | {crop_info}"
-        )
+        part_count = len(result.output_paths)
+        if part_count > 1:
+            first_name = os.path.basename(result.output_paths[0])
+            last_name = os.path.basename(result.output_paths[-1])
+            self._set_status(
+                f"Đã xuất xong {part_count} file video ({first_name} → {last_name}) | "
+                f"Tổng {result.duration_sec:.1f}s | {audio_info}"
+            )
+        else:
+            fname = os.path.basename(result.output_path)
+            if result.crop_box is not None and result.crop_box.is_cropped:
+                crop_info = (
+                    f"Đã cắt viền ({result.crop_box.orig_width}x{result.crop_box.orig_height} → "
+                    f"{result.crop_box.width}x{result.crop_box.height})"
+                )
+            elif self.autocrop_var.get():
+                crop_info = "Không có viền đen thừa"
+            else:
+                crop_info = "Tắt cắt viền đen"
+            self._set_status(
+                f"Xuất video thành công: {fname} | {result.duration_sec:.1f}s | {audio_info} | {crop_info}"
+            )
 
     def _on_recording_failed(self, exc: Exception) -> None:
         self._is_processing = False
         self._set_controls_locked(recording=False)
         self.record_btn.configure(
-            text="⏺ Bắt đầu quay (Record)",
+            text="⏺ Bắt đầu quay (Tách 2 phút/file)",
             state="normal",
             fg_color=BRAND_BLUE,
             hover_color=BRAND_BLUE_HOVER,

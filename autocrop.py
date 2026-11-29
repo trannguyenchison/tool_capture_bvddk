@@ -1,13 +1,11 @@
 """
-Module xử lý tự động phát hiện và cắt bỏ viền đen (Auto-crop Black Borders)
-chuyên dụng cho ảnh/video nội soi, siêu âm, capture card và webcam.
-Thuật toán chuẩn từ AutoCropNoiSoi:
-  Grayscale -> Threshold -> Erode 5x5 -> Largest External Contour -> BoundingRect -> Trim 4 cạnh
-Kết hợp tăng sáng/tương phản (alpha=1.08, beta=+8) và tăng độ nét 3x3 cho cả ảnh và video.
+Module xử lý tự động phát hiện và cắt bỏ viền đen (Auto-crop Black Borders),
+điều chỉnh màu sắc (Sáng / Tương phản / Bão hòa / Tông ấm-lạnh),
+và tăng sáng/tăng nét cho cả ảnh tĩnh và video.
 """
 
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
@@ -36,6 +34,25 @@ class CropBox:
     def to_ffmpeg_filter(self) -> str:
         """Chuyển đổi sang chuỗi bộ lọc crop của FFmpeg."""
         return f"crop={self.width}:{self.height}:{self.x}:{self.y}"
+
+
+@dataclass(frozen=True)
+class ColorSettings:
+    """Thông số điều chỉnh màu sắc do người dùng cấu hình trên thanh trượt."""
+
+    brightness: float = 0.0     # -50 .. +50
+    contrast: float = 1.0       # 0.50 .. 1.80
+    saturation: float = 1.0     # 0.00 .. 2.00
+    warmth: float = 0.0         # -30 .. +30 (dương: ấm/tăng đỏ, âm: lạnh/tăng xanh)
+
+    @property
+    def is_neutral(self) -> bool:
+        return (
+            abs(self.brightness) < 1e-3
+            and abs(self.contrast - 1.0) < 1e-3
+            and abs(self.saturation - 1.0) < 1e-3
+            and abs(self.warmth) < 1e-3
+        )
 
 
 # Ma trận kernel 5x5 để ăn mòn (erode) lọc nhiễu & chữ nhỏ nằm ngoài vùng nội soi
@@ -103,31 +120,20 @@ def detect_frame_crop_box(
     """
     Phát hiện vùng chứa nội dung chính (contour lớn nhất) trong một khung hình BGR,
     tự động bỏ qua chữ/thông số nhỏ trên dải viền đen của máy nội soi/siêu âm.
-
-    Args:
-        frame: Ảnh đầu vào dạng NumPy array (H, W, 3) hệ màu BGR của OpenCV.
-        threshold: Ngưỡng độ sáng (mặc định 12).
-        trim: Số pixel gọt thêm vào trong ở cả 4 cạnh để loại sạch viền mờ (mặc định 6).
-        min_border_px: Chỉ cắt nếu tổng viền loại bỏ >= giá trị này.
-        ensure_even: Ép kích thước width/height thành số chẵn (cần thiết cho video H.264).
     """
     if frame is None or frame.size == 0:
         return None
 
     orig_h, orig_w = frame.shape[:2]
 
-    # 1. Chuyển ảnh xám & nhị phân hóa theo ngưỡng đen
     if frame.ndim == 3:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     else:
         gray = frame
 
     _, mask = cv2.threshold(gray, int(threshold), 255, cv2.THRESH_BINARY)
-
-    # 2. Ăn mòn (erode 5x5) để loại bỏ nhiễu hạt & chữ nhỏ trên phần viền đen
     mask = cv2.erode(mask, ERODE_KERNEL, iterations=1)
 
-    # 3. Tìm tất cả đường viền ngoài và chọn vùng nội dung có diện tích lớn nhất
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         return None
@@ -135,11 +141,9 @@ def detect_frame_crop_box(
     largest = max(contours, key=cv2.contourArea)
     x, y, w, h = cv2.boundingRect(largest)
 
-    # Bỏ qua nếu vùng phát hiện quá nhỏ (ảnh tối đen hoàn toàn)
     if w < 32 or h < 32:
         return None
 
-    # 4. Gọt thêm `trim` pixel ở 4 cạnh để sát hoàn toàn mép vùng hình ảnh thực
     trim_px = max(0, int(trim))
     if trim_px > 0 and w > trim_px * 2 + 16 and h > trim_px * 2 + 16:
         x += trim_px
@@ -147,7 +151,6 @@ def detect_frame_crop_box(
         w -= trim_px * 2
         h -= trim_px * 2
 
-    # Kẹp tọa độ an toàn trong phạm vi ảnh gốc
     x = max(0, min(x, orig_w - 2))
     y = max(0, min(y, orig_h - 2))
     w = max(2, min(w, orig_w - x))
@@ -167,9 +170,7 @@ def auto_crop_image(
     threshold: int = 12,
     trim: int = 6,
 ) -> Tuple[np.ndarray, CropBox]:
-    """
-    Tự động cắt bỏ viền đen cho ảnh tĩnh theo thuật toán Contour lớn nhất + Trim.
-    """
+    """Tự động cắt bỏ viền đen cho ảnh tĩnh theo thuật toán Contour lớn nhất + Trim."""
     orig_h, orig_w = frame.shape[:2]
     box = detect_frame_crop_box(
         frame,
@@ -186,15 +187,79 @@ def auto_crop_image(
     return cropped, box
 
 
+def apply_color_adjustments(
+    frame: np.ndarray,
+    color: Optional[ColorSettings],
+) -> np.ndarray:
+    """
+    Áp dụng bộ chỉnh màu (Độ sáng, Tương phản, Bão hòa, Tông ấm/lạnh) cho khung hình BGR.
+    Dùng cho cả Live Preview, Chụp ảnh và đồng bộ với FFmpeg Video.
+    """
+    if frame is None or frame.size == 0 or color is None or color.is_neutral:
+        return frame
+
+    out = frame
+
+    # 1. Tương phản xoay quanh mức xám trung tính 128 + Độ sáng
+    if abs(color.contrast - 1.0) > 1e-3 or abs(color.brightness) > 1e-3:
+        alpha = float(color.contrast)
+        beta = float(color.brightness) + 128.0 * (1.0 - alpha)
+        out = cv2.convertScaleAbs(out, alpha=alpha, beta=beta)
+
+    # 2. Độ bão hòa màu (Saturation) trong hệ HSV
+    if abs(color.saturation - 1.0) > 1e-3:
+        hsv = cv2.cvtColor(out, cv2.COLOR_BGR2HSV)
+        s_ch = hsv[:, :, 1].astype(np.float32) * float(color.saturation)
+        hsv[:, :, 1] = np.clip(s_ch, 0, 255).astype(np.uint8)
+        out = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+
+    # 3. Cân bằng tông màu Ấm / Lạnh (+Đỏ / -Xanh dương)
+    if abs(color.warmth) > 1e-3:
+        w = int(round(color.warmth))
+        b, g, r = cv2.split(out)
+        if w > 0:
+            r = cv2.add(r, w)
+            b = cv2.subtract(b, w)
+        else:
+            r = cv2.subtract(r, -w)
+            b = cv2.add(b, -w)
+        out = cv2.merge((b, g, r))
+
+    return out
+
+
+def build_ffmpeg_color_filters(color: Optional[ColorSettings]) -> List[str]:
+    """Tạo chuỗi bộ lọc FFmpeg khớp chính xác với `apply_color_adjustments`."""
+    if color is None or color.is_neutral:
+        return []
+
+    filters: List[str] = []
+
+    if abs(color.contrast - 1.0) > 1e-3 or abs(color.brightness) > 1e-3:
+        alpha = float(color.contrast)
+        beta = float(color.brightness) + 128.0 * (1.0 - alpha)
+        expr = f"clip(val*{alpha:.4f}+{beta:.4f},0,255)"
+        filters.append(f"lutrgb=r='{expr}':g='{expr}':b='{expr}'")
+
+    if abs(color.saturation - 1.0) > 1e-3:
+        filters.append(f"eq=saturation={float(color.saturation):.4f}")
+
+    if abs(color.warmth) > 1e-3:
+        w = float(color.warmth)
+        r_expr = f"clip(val+{w:.4f},0,255)"
+        b_expr = f"clip(val-{w:.4f},0,255)"
+        filters.append(f"lutrgb=r='{r_expr}':b='{b_expr}'")
+
+    return filters
+
+
 def enhance_image_frame(
     frame: np.ndarray,
     alpha: float = 1.08,
     beta: float = 8.0,
     sharpen: bool = True,
 ) -> np.ndarray:
-    """
-    Tăng sáng/tương phản và tăng độ nét cho khung hình BGR sau khi đã cắt viền đen.
-    """
+    """Tăng sáng/tương phản và tăng độ nét cho khung hình BGR sau khi đã cắt viền đen."""
     if frame is None or frame.size == 0:
         return frame
 
@@ -208,7 +273,7 @@ def build_ffmpeg_enhance_filters(
     alpha: float = 1.08,
     beta: float = 8.0,
     sharpen: bool = True,
-) -> list[str]:
+) -> List[str]:
     """
     Tạo chuỗi bộ lọc FFmpeg tương đương chính xác với `enhance_image_frame`:
     - `lutrgb`: tính trực tiếp clip(val * alpha + beta, 0, 255) trên 3 kênh R/G/B
@@ -254,7 +319,7 @@ def detect_video_crop_box(
         else:
             indices = None
 
-        boxes: list[CropBox] = []
+        boxes: List[CropBox] = []
 
         if indices is not None:
             for idx in indices:
