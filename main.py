@@ -128,16 +128,15 @@ MODIFIER_KEYSYMS = {
 
 def play_capture_success_sound(tk_root: Optional[tk.Misc] = None) -> None:
     """
-    Phát âm thanh thông báo ("Okê") khi chụp và lưu ảnh thành công trên luồng nền:
-    - Ưu tiên phát file âm thanh `assets/capture_success.wav` (hoặc `.mp3`).
+    Phát âm thanh thông báo ("bíp bíp") khi chụp và lưu ảnh thành công trên luồng nền:
+    - Ưu tiên phát file âm thanh `assets/capture_success.wav`.
     - Windows: dùng `winsound.PlaySound` với cờ `SND_FILENAME | SND_ASYNC | SND_NODEFAULT`
-      (nếu thiếu file hoặc lỗi thiết bị âm thanh sẽ fallback sang `winsound.Beep(1800, 130)`).
+      (nếu thiếu file hoặc lỗi thiết bị âm thanh sẽ fallback sang 2 tiếng `winsound.Beep(1800, 90)`).
     - macOS: dùng `afplay` phát file âm thanh trong `assets/`.
     - Linux: dùng `paplay` hoặc `aplay` (nếu có), hoặc fallback chuông hệ thống.
     """
     def _play() -> None:
         wav_path = resource_path("assets/capture_success.wav")
-        mp3_path = resource_path("assets/capture_success.mp3")
         try:
             if sys.platform.startswith("win"):
                 import winsound  # type: ignore
@@ -153,13 +152,15 @@ def play_capture_success_sound(tk_root: Optional[tk.Misc] = None) -> None:
                         pass
 
                 try:
-                    winsound.Beep(1800, 130)
+                    winsound.Beep(1800, 90)
+                    time.sleep(0.07)
+                    winsound.Beep(1800, 90)
                     return
                 except Exception:
                     winsound.MessageBeep(winsound.MB_OK)
                     return
             elif sys.platform == "darwin":
-                for candidate in (wav_path, mp3_path, Path("/System/Library/Sounds/Ping.aiff")):
+                for candidate in (wav_path, Path("/System/Library/Sounds/Ping.aiff")):
                     if candidate.is_file():
                         subprocess.run(
                             ["afplay", str(candidate)],
