@@ -7,7 +7,7 @@
 ## 1. Giới thiệu tổng quan
 Phần mềm **BVDK_KienGiang_Capture (Auto-Crop Capture Studio)** hỗ trợ bác sĩ và kỹ thuật viên:
 - Xem trực tiếp hình ảnh từ **Capture Card / Máy nội soi / Máy siêu âm / Camera** với độ trễ thấp.
-- **Mặc định chụp ảnh & quay video ở độ phân giải `480p`** (nhẹ, rõ nét, tối ưu lưu trữ; có thể chuyển sang `720p`, `1080p` hoặc `Auto` bất kỳ lúc nào).
+- **Mặc định chụp ảnh & quay video ở độ phân giải `720p`** (rõ nét, tối ưu lưu trữ; có thể chuyển sang `480p`, `1080p` hoặc `Auto` bất kỳ lúc nào).
 - **Chụp ảnh tức thì** bằng nút bấm, phím tắt bàn phím hoặc bàn đạp chân (Foot Pedal) — ngay cả khi đang quay video.
 - **Phản hồi khi chụp ảnh thành công:** màn hình nhá sáng trắng + phát tiếng **bíp bíp** để bác sĩ nhận biết ngay mà không cần nhìn sát màn hình.
 - **Tự động cắt viền thừa** quanh khung hình nội soi/siêu âm và **tăng độ sáng / độ sắc nét**.
@@ -32,12 +32,12 @@ Phần mềm **BVDK_KienGiang_Capture (Auto-Crop Capture Studio)** hỗ trợ b�
    - Bấm vào ô **Camera / Capture Card** để chọn đúng thiết bị thu hình (ví dụ: `[0] USB Video` hoặc `[1] Capture Card`).
    - Nếu vừa cắm dây thiết bị mới, bấm nút **`↻ Quét lại`** ở góc trên Bảng Điều Khiển.
 2. **Chọn Độ phân giải (Chụp & Quay):**
-   - Mặc định phần mềm chọn sẵn **`480p`** cho cả chụp ảnh và quay video.
-   - Có thể đổi nhanh sang **`720p`**, **`1080p`** hoặc **`Auto`** (chuẩn gốc của thiết bị).
+   - Mặc định phần mềm chọn sẵn **`720p`** cho cả chụp ảnh và quay video.
+   - Có thể đổi nhanh sang **`480p`**, **`1080p`** hoặc **`Auto`** (chuẩn gốc của thiết bị).
 3. **Chọn Micro thu âm (khi quay video):**
    - Chọn Micro muốn thu tiếng bác sĩ hoặc chọn **`Không thu âm (Chỉ quay hình)`** nếu chỉ cần quay hình.
 4. **Chọn Thời lượng file quay:**
-   - Chọn mức tự động tách file: **`1 phút`**, **`2 phút`** (mặc định), **`3 phút`** hoặc **`5 phút`**.
+   - Chọn mức tự động tách file: **`1 phút`**, **`2 phút`**, **`3 phút`** hoặc **`5 phút`** (mặc định).
 5. **Chọn Định dạng ảnh & Thư mục lưu:**
    - **Định dạng ảnh:** chọn **`JPG`** (nhẹ, chất lượng 100%) hoặc **`PNG`** (không nén).
    - **Thư mục lưu:** bấm nút **`📁 Thư mục`** để chọn nơi lưu ảnh chụp và video trên máy tính (mặc định lưu tại `Videos\BVDK_KienGiang_Capture`).

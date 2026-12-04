@@ -6,7 +6,7 @@ Thông tin liên hệ: Trần Sơn - Phòng CNTT - BVĐK Kiên Giang
 Tính năng:
 - Giao diện thương hiệu Xanh dương (#074EB3) & Hồng cánh sen (#FC058E) đồng bộ theo Logo BVĐK Kiên Giang
 - Thanh điều chỉnh màu sắc thời gian thực (Độ sáng, Tương phản, Bão hòa, Tông Ấm/Lạnh)
-- Mặc định chụp ảnh & quay video độ phân giải 480p (có thể đổi sang 720p, 1080p, Auto)
+- Mặc định chụp ảnh & quay video độ phân giải 720p (có thể đổi sang 480p, 1080p, Auto)
 - Tự động cắt viền (Contour lớn nhất + Trim) & Tăng sáng/Tăng nét cho cả ảnh và video
 - Chụp ảnh: nhá sáng trắng toàn bộ cửa sổ + phát âm báo bíp, chụp được cả lúc đang quay
 - Quay video liên tục: tùy chỉnh thời lượng tách file 1, 2, 3 hoặc 5 phút/file và phát tiếng bíp nhắc mỗi 20 giây
@@ -74,7 +74,7 @@ CLINIC_NAME = "Bệnh viện Đa khoa Kiên Giang"
 IT_CONTACT = "Trần Sơn - Phòng CNTT - BVĐK Kiên Giang"
 
 # Độ phân giải mặc định cho chụp ảnh & quay video
-DEFAULT_RESOLUTION = "480p"
+DEFAULT_RESOLUTION = "720p"
 
 # Tùy chọn thời lượng cắt mỗi phân đoạn video liên tục (1, 2, 3 và 5 phút)
 VIDEO_DURATION_OPTIONS: Dict[str, int] = {
@@ -83,7 +83,7 @@ VIDEO_DURATION_OPTIONS: Dict[str, int] = {
     "3 phút": 3,
     "5 phút": 5,
 }
-DEFAULT_VIDEO_MINUTES = 2
+DEFAULT_VIDEO_MINUTES = 5
 
 # Chu kỳ phát tiếng bíp nhắc khi đang quay video (giây)
 RECORDING_BEEP_INTERVAL_SECONDS = 20.0
@@ -962,7 +962,7 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.camera_selector.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 8))
 
-        # 2. Độ phân giải (mặc định 480p cho cả chụp và quay)
+        # 2. Độ phân giải (mặc định 720p cho cả chụp và quay)
         ctk.CTkLabel(
             sidebar_body,
             text="Độ phân giải (Chụp & Quay)",
