@@ -1,14 +1,15 @@
 """
 Phần mềm Chụp ảnh & Quay video Y khoa (Tự động cắt viền)
-Đơn vị: Phòng khám Đa khoa Trung Cang
-Hỗ trợ kỹ thuật: Mr. Sơn: 0973 003 173 - Mr. Thành: 0907 87 2255
+Đơn vị: Bệnh viện Đa khoa Kiên Giang
+Thông tin liên hệ: Trần Sơn - Phòng CNTT - BVĐK Kiên Giang
 
 Tính năng:
-- Giao diện thương hiệu Xanh dương (#293585) & Xanh lá (#80C141) kèm Logo Trung Cang
+- Giao diện thương hiệu Xanh dương (#074EB3) & Hồng cánh sen (#FC058E) đồng bộ theo Logo BVĐK Kiên Giang
 - Thanh điều chỉnh màu sắc thời gian thực (Độ sáng, Tương phản, Bão hòa, Tông Ấm/Lạnh)
+- Mặc định chụp ảnh & quay video độ phân giải 480p (có thể đổi sang 720p, 1080p, Auto)
 - Tự động cắt viền (Contour lớn nhất + Trim) & Tăng sáng/Tăng nét cho cả ảnh và video
-- Chụp ảnh: nhá sáng trắng toàn bộ cửa sổ + kêu bíp từ BIOS/hệ thống, chụp được cả lúc đang quay
-- Quay video liên tục: tự động cắt thành nhiều file nhỏ mỗi file 2 phút không gián đoạn
+- Chụp ảnh: nhá sáng trắng toàn bộ cửa sổ + phát âm báo bíp, chụp được cả lúc đang quay
+- Quay video liên tục: tùy chỉnh thời lượng tách file 1, 2, 3 hoặc 5 phút/file và phát tiếng bíp nhắc mỗi 20 giây
 """
 
 from datetime import datetime
@@ -48,32 +49,44 @@ from recorder import (
 )
 
 # ----------------------------------------------------------------------
-# BẢNG MÀU THƯƠNG HIỆU PHÒNG KHÁM ĐA KHOA TRUNG CANG (Lấy chuẩn từ Logo)
+# BẢNG MÀU THƯƠNG HIỆU BỆNH VIỆN ĐA KHOA KIÊN GIANG (Đồng bộ chuẩn từ Logo)
 # ----------------------------------------------------------------------
-BRAND_BLUE = "#293585"
-BRAND_BLUE_HOVER = "#1E2868"
-BRAND_BLUE_MID = "#5E71A8"
-BRAND_BLUE_MID_HOVER = "#495B91"
-BRAND_BLUE_SOFT = "#EEF3FB"
-BRAND_BLUE_BORDER = "#C7D6EE"
+BRAND_BLUE = "#074EB3"
+BRAND_BLUE_HOVER = "#053B8A"
+BRAND_BLUE_MID = "#4371B8"
+BRAND_BLUE_MID_HOVER = "#325EA4"
+BRAND_BLUE_SOFT = "#EAF2FD"
+BRAND_BLUE_BORDER = "#BCD4F5"
 
-BRAND_GREEN = "#80C141"
-BRAND_GREEN_BTN = "#6EB332"
-BRAND_GREEN_HOVER = "#5A9826"
-BRAND_GREEN_DARK = "#4A821C"
-BRAND_GREEN_SOFT = "#F2FAE9"
-BRAND_GREEN_BORDER = "#BFE29C"
+BRAND_PINK = "#FC058E"
+BRAND_PINK_BTN = "#D8057B"
+BRAND_PINK_HOVER = "#B40466"
+BRAND_PINK_DARK = "#A8045F"
+BRAND_PINK_SOFT = "#FDF0F7"
+BRAND_PINK_BORDER = "#F6B8DA"
 
-APP_BG = "#EBF2FA"
+APP_BG = "#E8F0FA"
 CARD_BG = "#FFFFFF"
-TEXT_DARK = "#1E293B"
-TEXT_MUTED = "#64748B"
+TEXT_DARK = "#0F2140"
+TEXT_MUTED = "#5A6B86"
 
-CLINIC_NAME = "Phòng khám Đa khoa Trung Cang"
-IT_CONTACT = "Mr. Sơn: 0973 003 173 - Mr. Thành: 0907 87 2255"
+CLINIC_NAME = "Bệnh viện Đa khoa Kiên Giang"
+IT_CONTACT = "Trần Sơn - Phòng CNTT - BVĐK Kiên Giang"
 
-# Thời lượng cắt mỗi phân đoạn video liên tục (120 giây = 2 phút)
-VIDEO_SEGMENT_SECONDS = 120.0
+# Độ phân giải mặc định cho chụp ảnh & quay video
+DEFAULT_RESOLUTION = "480p"
+
+# Tùy chọn thời lượng cắt mỗi phân đoạn video liên tục (1, 2, 3 và 5 phút)
+VIDEO_DURATION_OPTIONS: Dict[str, int] = {
+    "1 phút": 1,
+    "2 phút": 2,
+    "3 phút": 3,
+    "5 phút": 5,
+}
+DEFAULT_VIDEO_MINUTES = 2
+
+# Chu kỳ phát tiếng bíp nhắc khi đang quay video (giây)
+RECORDING_BEEP_INTERVAL_SECONDS = 20.0
 
 ctk.set_appearance_mode("Light")
 ctk.set_default_color_theme("blue")
@@ -82,19 +95,19 @@ ctk.set_default_color_theme("blue")
 def get_settings_file() -> Path:
     """
     Đường dẫn file lưu cấu hình bền vững sau khi tắt/mở lại máy:
-    - Trên Windows: lưu tại %LOCALAPPDATA%\\TrungCang_Capture\\settings.json
+    - Trên Windows: lưu tại %LOCALAPPDATA%\\BVDK_KienGiang_Capture\\settings.json
       (luôn có quyền ghi ngay cả khi đặt .exe trong Program Files hoặc chạy không cần quyền Admin).
-    - Trên macOS / Linux: lưu cạnh main.py (hoặc ~/Library/Application Support/TrungCang_Capture khi đóng gói).
+    - Trên macOS / Linux: lưu cạnh main.py (hoặc ~/.bvdk_kiengiang_capture khi đóng gói).
     """
     if sys.platform.startswith("win"):
         base = os.getenv("LOCALAPPDATA") or os.getenv("APPDATA")
         if base:
-            cfg_dir = Path(base) / "TrungCang_Capture"
+            cfg_dir = Path(base) / "BVDK_KienGiang_Capture"
             cfg_dir.mkdir(parents=True, exist_ok=True)
             return cfg_dir / "settings.json"
 
     if getattr(sys, "frozen", False):
-        cfg_dir = Path.home() / ".trungcang_capture"
+        cfg_dir = Path.home() / ".bvdk_kiengiang_capture"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         return cfg_dir / "settings.json"
 
@@ -113,10 +126,10 @@ def resource_path(relative_path: str) -> Path:
 SETTINGS_FILE = get_settings_file()
 
 RESOLUTION_PRESETS: Dict[str, Optional[Tuple[int, int]]] = {
-    "Auto": None,
-    "1080p": (1920, 1080),
-    "720p": (1280, 720),
     "480p": (640, 480),
+    "720p": (1280, 720),
+    "1080p": (1920, 1080),
+    "Auto": None,
 }
 
 MODIFIER_KEYSYMS = {
@@ -198,6 +211,72 @@ def play_capture_success_sound(tk_root: Optional[tk.Misc] = None) -> None:
 def play_bios_beep(tk_root: Optional[tk.Misc] = None) -> None:
     """Bí danh tương thích ngược để phát âm thanh chụp ảnh thành công."""
     play_capture_success_sound(tk_root)
+
+
+def play_recording_beep_sound(tk_root: Optional[tk.Misc] = None) -> None:
+    """
+    Phát một tiếng bíp nhẹ mỗi 20 giây khi đang quay video để người dùng biết phần mềm vẫn đang quay:
+    - Ưu tiên phát file `assets/recording_beep.wav` (1000 Hz, 130 ms).
+    - Windows: `winsound.PlaySound` (fallback `winsound.Beep(1000, 130)`).
+    - macOS: `afplay` (fallback Tink.aiff).
+    - Linux: `paplay` / `aplay` (fallback chuông hệ thống).
+    """
+    def _play() -> None:
+        wav_path = resource_path("assets/recording_beep.wav")
+        try:
+            if sys.platform.startswith("win"):
+                import winsound  # type: ignore
+
+                if wav_path.is_file():
+                    try:
+                        winsound.PlaySound(
+                            str(wav_path),
+                            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+                        )
+                        return
+                    except Exception:
+                        pass
+
+                try:
+                    winsound.Beep(1000, 130)
+                    return
+                except Exception:
+                    winsound.MessageBeep(winsound.MB_OK)
+                    return
+            elif sys.platform == "darwin":
+                for candidate in (wav_path, Path("/System/Library/Sounds/Tink.aiff")):
+                    if candidate.is_file():
+                        subprocess.run(
+                            ["afplay", str(candidate)],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3,
+                        )
+                        return
+            else:
+                if wav_path.is_file():
+                    for player in ("paplay", "aplay"):
+                        try:
+                            subprocess.run(
+                                [player, str(wav_path)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=3,
+                                check=True,
+                            )
+                            return
+                        except Exception:
+                            continue
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+        except Exception:
+            if tk_root is not None:
+                try:
+                    tk_root.after(0, tk_root.bell)
+                except Exception:
+                    pass
+
+    threading.Thread(target=_play, name="RecordingBeepThread", daemon=True).start()
 
 
 def format_hotkey_display(tk_sequence: str) -> str:
@@ -351,7 +430,7 @@ class InlineSelector(ctk.CTkFrame):
                 height=30,
                 corner_radius=6,
                 fg_color=BRAND_BLUE if is_active else "transparent",
-                hover_color=BRAND_BLUE_HOVER if is_active else BRAND_GREEN_SOFT,
+                hover_color=BRAND_BLUE_HOVER if is_active else BRAND_PINK_SOFT,
                 text_color="#FFFFFF" if is_active else TEXT_DARK,
                 font=ctk.CTkFont(size=12, weight="bold" if is_active else "normal"),
                 command=lambda v=val: self._choose(v),
@@ -367,7 +446,7 @@ class InlineSelector(ctk.CTkFrame):
 
 
 class AutoCropStudioApp(ctk.CTk):
-    """Cửa sổ chính của phần mềm Chụp ảnh & Quay video - Phòng khám Đa khoa Trung Cang."""
+    """Cửa sổ chính của phần mềm Chụp ảnh & Quay video - Bệnh viện Đa khoa Kiên Giang."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -384,7 +463,7 @@ class AutoCropStudioApp(ctk.CTk):
 
         self._settings = self._load_settings()
 
-        default_dir = Path.home() / "Videos" / "TrungCang_Capture"
+        default_dir = Path.home() / "Videos" / "BVDK_KienGiang_Capture"
         self.output_dir = str(self._settings.get("output_dir") or default_dir)
         Path(self.output_dir).mkdir(parents=True, exist_ok=True)
 
@@ -432,10 +511,11 @@ class AutoCropStudioApp(ctk.CTk):
         self._audio_devices: List[AudioDevice] = []
         self._selected_camera_idx: Optional[int] = None
 
-        # Trạng thái quay video, hậu kỳ & bộ đếm ảnh chụp
+        # Trạng thái quay video, hậu kỳ, bíp nhắc mỗi 20s & bộ đếm ảnh chụp
         self._recorder: Optional[AVRecorder] = None
         self._is_processing: bool = False
         self._rec_snapshot_count: int = 0
+        self._last_rec_beep_step: int = 0
         self._snapshot_seq_lock = threading.Lock()
         self._snapshot_last_seq: Dict[Tuple[str, str], int] = {}
 
@@ -451,15 +531,24 @@ class AutoCropStudioApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _setup_window_icon(self) -> None:
-        """Đặt biểu tượng cửa sổ bằng icon ứng dụng (app_icon.ico / app_icon.png)."""
+        """Đặt biểu tượng cửa sổ bằng logo BVĐK Kiên Giang (logo.ico / logo.png)."""
         try:
-            ico_path = resource_path("assets/app_icon.ico")
-            png_path = resource_path("assets/app_icon.png")
+            ico_path = resource_path("assets/logo.ico")
+            png_path = resource_path("assets/logo.png")
+            if not ico_path.is_file():
+                ico_path = resource_path("assets/app_icon.ico")
+            if not png_path.is_file():
+                png_path = resource_path("assets/app_icon.png")
+
             if sys.platform.startswith("win") and ico_path.is_file():
                 self.iconbitmap(str(ico_path))
             elif png_path.is_file():
-                icon_img = Image.open(png_path).convert("RGBA").resize((64, 64), Image.LANCZOS)
-                self._icon_photo = ImageTk.PhotoImage(icon_img)
+                src = Image.open(png_path).convert("RGBA")
+                src.thumbnail((64, 64), Image.LANCZOS)
+                icon_canvas = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+                offset = ((64 - src.width) // 2, (64 - src.height) // 2)
+                icon_canvas.paste(src, offset, src)
+                self._icon_photo = ImageTk.PhotoImage(icon_canvas)
                 self.iconphoto(True, self._icon_photo)
         except Exception:
             pass
@@ -494,6 +583,7 @@ class AutoCropStudioApp(ctk.CTk):
             "color_locked": self._color_locked,
             "img_format": self.img_format_var.get(),
             "resolution": self.resolution_var.get(),
+            "video_segment_minutes": self._get_selected_video_minutes(),
             "camera_label": self.camera_selector.get(),
             "mic_name": self.mic_selector.get(),
         }
@@ -502,6 +592,22 @@ class AutoCropStudioApp(ctk.CTk):
             SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         except Exception:
             pass
+
+    def _get_selected_video_minutes(self) -> int:
+        return VIDEO_DURATION_OPTIONS.get(self.video_duration_var.get(), DEFAULT_VIDEO_MINUTES)
+
+    def _record_idle_button_text(self) -> str:
+        mins = self._get_selected_video_minutes()
+        return f"⏺ Bắt đầu quay (Tách {mins} phút/file)"
+
+    def _on_video_duration_selected(self, _choice: str) -> None:
+        self.camera_selector.collapse()
+        self.mic_selector.collapse()
+        if self._recorder is None and not self._is_processing:
+            self.record_btn.configure(text=self._record_idle_button_text())
+        self._save_settings()
+        mins = self._get_selected_video_minutes()
+        self._set_status(f"Đã đặt thời lượng cắt file quay: {mins} phút/file.")
 
     # ------------------------------------------------------------------
     # XÂY DỰNG GIAO DIỆN
@@ -513,7 +619,7 @@ class AutoCropStudioApp(ctk.CTk):
         self.grid_rowconfigure(1, weight=1)  # Live Preview + Bảng điều khiển
         self.grid_rowconfigure(2, weight=0)  # Thanh trạng thái & thông tin liên hệ
 
-        # === HÀNG 0: THANH TIÊU ĐỀ THƯƠNG HIỆU & LOGO TRUNG CANG ===
+        # === HÀNG 0: THANH TIÊU ĐỀ THƯƠNG HIỆU & LOGO BVĐK KIÊN GIANG ===
         header_wrapper = ctk.CTkFrame(
             self,
             corner_radius=12,
@@ -528,8 +634,10 @@ class AutoCropStudioApp(ctk.CTk):
         if logo_path.is_file():
             try:
                 pil_logo = Image.open(logo_path).convert("RGBA")
+                logo_h = 58
+                logo_w = max(1, int(round(logo_h * pil_logo.width / max(1, pil_logo.height))))
                 self._logo_ctk_image = ctk.CTkImage(
-                    light_image=pil_logo, dark_image=pil_logo, size=(58, 58)
+                    light_image=pil_logo, dark_image=pil_logo, size=(logo_w, logo_h)
                 )
                 logo_lbl = ctk.CTkLabel(header_wrapper, image=self._logo_ctk_image, text="")
                 logo_lbl.grid(row=0, column=0, padx=(14, 12), pady=(8, 6))
@@ -541,7 +649,7 @@ class AutoCropStudioApp(ctk.CTk):
 
         ctk.CTkLabel(
             brand_text_frame,
-            text="PHÒNG KHÁM ĐA KHOA TRUNG CANG",
+            text="BỆNH VIỆN ĐA KHOA KIÊN GIANG",
             font=ctk.CTkFont(size=18, weight="bold"),
             text_color=BRAND_BLUE,
         ).grid(row=0, column=0, sticky="w")
@@ -551,7 +659,7 @@ class AutoCropStudioApp(ctk.CTk):
             text="  Hệ thống Chụp ảnh & Quay video • Tự động cắt viền  ",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color="#FFFFFF",
-            fg_color=BRAND_GREEN,
+            fg_color=BRAND_PINK_BTN,
             corner_radius=6,
             height=22,
         ).grid(row=1, column=0, sticky="w", pady=(3, 0))
@@ -567,19 +675,19 @@ class AutoCropStudioApp(ctk.CTk):
 
         ctk.CTkLabel(
             it_card,
-            text="Hỗ trợ kỹ thuật",
+            text="Thông tin liên hệ",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=BRAND_BLUE,
         ).grid(row=0, column=0, sticky="e", padx=12, pady=(5, 0))
 
         ctk.CTkLabel(
             it_card,
-            text="Mr. Sơn: 0973 003 173  -  Mr. Thành: 0907 87 2255",
+            text=IT_CONTACT,
             font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=BRAND_GREEN_DARK,
+            text_color=BRAND_PINK_DARK,
         ).grid(row=1, column=0, sticky="e", padx=12, pady=(1, 6))
 
-        accent_bar = ctk.CTkFrame(header_wrapper, height=3, fg_color=BRAND_GREEN, corner_radius=2)
+        accent_bar = ctk.CTkFrame(header_wrapper, height=3, fg_color=BRAND_PINK, corner_radius=2)
         accent_bar.grid(row=1, column=0, columnspan=3, sticky="ew", padx=10, pady=(0, 4))
 
         # === HÀNG 1 - CỘT TRÁI: LIVE PREVIEW + THANH ĐIỀU CHỈNH MÀU SẮC ===
@@ -593,7 +701,7 @@ class AutoCropStudioApp(ctk.CTk):
         self.preview_container = ctk.CTkFrame(
             left_column,
             corner_radius=12,
-            fg_color="#141C3A",
+            fg_color="#0A1A38",
             border_width=2,
             border_color=BRAND_BLUE,
         )
@@ -609,7 +717,7 @@ class AutoCropStudioApp(ctk.CTk):
             top_bar,
             text="● LIVE PREVIEW",
             font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=BRAND_GREEN,
+            text_color="#38BDF8",
         )
         self.live_badge.grid(row=0, column=0, sticky="w")
 
@@ -617,7 +725,7 @@ class AutoCropStudioApp(ctk.CTk):
             top_bar,
             text="",
             font=ctk.CTkFont(size=12, weight="bold"),
-            text_color="#B7F37C",
+            text_color="#F9A8D4",
         )
         self.snapshot_toast_label.grid(row=0, column=1, padx=12)
 
@@ -629,7 +737,7 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.stream_info_label.grid(row=0, column=2, sticky="e")
 
-        self.preview_host = ctk.CTkFrame(self.preview_container, fg_color="#090E1E", corner_radius=10)
+        self.preview_host = ctk.CTkFrame(self.preview_container, fg_color="#060F24", corner_radius=10)
         self.preview_host.grid(row=1, column=0, sticky="nsew", padx=12, pady=(4, 12))
         self.preview_host.grid_rowconfigure(0, weight=1)
         self.preview_host.grid_columnconfigure(0, weight=1)
@@ -639,7 +747,7 @@ class AutoCropStudioApp(ctk.CTk):
             self.preview_host,
             text="Đang dò tìm thiết bị Camera / Capture Card...",
             fg="#CBD5E1",
-            bg="#090E1E",
+            bg="#060F24",
             font=("Helvetica", 14),
         )
         self.preview_label.grid(row=0, column=0, sticky="nsew", padx=4, pady=4)
@@ -711,7 +819,7 @@ class AutoCropStudioApp(ctk.CTk):
             to=50,
             number_of_steps=100,
             fg_color=BRAND_BLUE_SOFT,
-            progress_color=BRAND_GREEN,
+            progress_color=BRAND_PINK_BTN,
             button_color=BRAND_BLUE,
             button_hover_color=BRAND_BLUE_HOVER,
             command=self._on_color_slider_changed,
@@ -733,7 +841,7 @@ class AutoCropStudioApp(ctk.CTk):
             to=1.80,
             number_of_steps=130,
             fg_color=BRAND_BLUE_SOFT,
-            progress_color=BRAND_GREEN,
+            progress_color=BRAND_PINK_BTN,
             button_color=BRAND_BLUE,
             button_hover_color=BRAND_BLUE_HOVER,
             command=self._on_color_slider_changed,
@@ -755,7 +863,7 @@ class AutoCropStudioApp(ctk.CTk):
             to=2.00,
             number_of_steps=200,
             fg_color=BRAND_BLUE_SOFT,
-            progress_color=BRAND_GREEN,
+            progress_color=BRAND_PINK_BTN,
             button_color=BRAND_BLUE,
             button_hover_color=BRAND_BLUE_HOVER,
             command=self._on_color_slider_changed,
@@ -777,7 +885,7 @@ class AutoCropStudioApp(ctk.CTk):
             to=30,
             number_of_steps=60,
             fg_color=BRAND_BLUE_SOFT,
-            progress_color=BRAND_GREEN,
+            progress_color=BRAND_PINK_BTN,
             button_color=BRAND_BLUE,
             button_hover_color=BRAND_BLUE_HOVER,
             command=self._on_color_slider_changed,
@@ -791,7 +899,7 @@ class AutoCropStudioApp(ctk.CTk):
         # === HÀNG 1 - CỘT PHẢI: BẢNG ĐIỀU KHIỂN ===
         self.sidebar = ctk.CTkFrame(
             self,
-            width=344,
+            width=352,
             corner_radius=12,
             fg_color=CARD_BG,
             border_width=1,
@@ -800,9 +908,10 @@ class AutoCropStudioApp(ctk.CTk):
         self.sidebar.grid(row=1, column=1, sticky="nsew", padx=(6, 14), pady=(0, 8))
         self.sidebar.grid_propagate(False)
         self.sidebar.grid_columnconfigure(0, weight=1)
+        self.sidebar.grid_rowconfigure(1, weight=1)
 
         header_row = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        header_row.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+        header_row.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 4))
         header_row.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -827,36 +936,46 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.refresh_btn.grid(row=0, column=1, sticky="e")
 
+        # Khu vực cài đặt có thể cuộn mượt để nút Chụp/Quay luôn cố định bên dưới
+        sidebar_body = ctk.CTkScrollableFrame(
+            self.sidebar,
+            fg_color="transparent",
+            scrollbar_button_color=BRAND_BLUE_BORDER,
+            scrollbar_button_hover_color=BRAND_BLUE_MID,
+        )
+        sidebar_body.grid(row=1, column=0, sticky="nsew", padx=4, pady=(0, 4))
+        sidebar_body.grid_columnconfigure(0, weight=1)
+
         # 1. Nguồn Camera
         ctk.CTkLabel(
-            self.sidebar,
+            sidebar_body,
             text="Camera / Capture Card",
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color=BRAND_BLUE,
-        ).grid(row=1, column=0, sticky="w", padx=12, pady=(4, 3))
+        ).grid(row=0, column=0, sticky="w", padx=6, pady=(2, 3))
 
         self.camera_selector = InlineSelector(
-            self.sidebar,
+            sidebar_body,
             values=["Đang quét..."],
             command=self._on_camera_selected,
             on_expand=lambda: self.mic_selector.collapse(),
         )
-        self.camera_selector.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self.camera_selector.grid(row=1, column=0, sticky="ew", padx=6, pady=(0, 8))
 
-        # 2. Độ phân giải (1 chạm)
+        # 2. Độ phân giải (mặc định 480p cho cả chụp và quay)
         ctk.CTkLabel(
-            self.sidebar,
-            text="Độ phân giải",
+            sidebar_body,
+            text="Độ phân giải (Chụp & Quay)",
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color=BRAND_BLUE,
-        ).grid(row=3, column=0, sticky="w", padx=12, pady=(2, 3))
+        ).grid(row=2, column=0, sticky="w", padx=6, pady=(2, 3))
 
-        init_res = str(self._settings.get("resolution") or "Auto")
+        init_res = str(self._settings.get("resolution") or DEFAULT_RESOLUTION)
         if init_res not in RESOLUTION_PRESETS:
-            init_res = "Auto"
+            init_res = DEFAULT_RESOLUTION
         self.resolution_var = ctk.StringVar(value=init_res)
         self.resolution_seg = ctk.CTkSegmentedButton(
-            self.sidebar,
+            sidebar_body,
             values=list(RESOLUTION_PRESETS.keys()),
             variable=self.resolution_var,
             fg_color=BRAND_BLUE_SOFT,
@@ -867,33 +986,33 @@ class AutoCropStudioApp(ctk.CTk):
             text_color="#FFFFFF",
             command=self._on_resolution_selected,
         )
-        self.resolution_seg.grid(row=4, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self.resolution_seg.grid(row=3, column=0, sticky="ew", padx=6, pady=(0, 8))
 
         # 3. Micro thu âm
         ctk.CTkLabel(
-            self.sidebar,
+            sidebar_body,
             text="Micro thu âm",
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color=BRAND_BLUE,
-        ).grid(row=5, column=0, sticky="w", padx=12, pady=(2, 3))
+        ).grid(row=4, column=0, sticky="w", padx=6, pady=(2, 3))
 
         self.mic_selector = InlineSelector(
-            self.sidebar,
+            sidebar_body,
             values=["Đang quét..."],
             command=self._on_mic_selected,
             on_expand=lambda: self.camera_selector.collapse(),
         )
-        self.mic_selector.grid(row=6, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self.mic_selector.grid(row=5, column=0, sticky="ew", padx=6, pady=(0, 8))
 
         # 4. Cài đặt Cắt viền + Tăng sáng/Tăng nét
         crop_frame = ctk.CTkFrame(
-            self.sidebar,
+            sidebar_body,
             corner_radius=10,
-            fg_color=BRAND_GREEN_SOFT,
+            fg_color=BRAND_PINK_SOFT,
             border_width=1,
-            border_color=BRAND_GREEN_BORDER,
+            border_color=BRAND_PINK_BORDER,
         )
-        crop_frame.grid(row=7, column=0, sticky="ew", padx=12, pady=(0, 10))
+        crop_frame.grid(row=6, column=0, sticky="ew", padx=6, pady=(0, 8))
         crop_frame.grid_columnconfigure(0, weight=1)
 
         init_autocrop = bool(self._settings.get("auto_crop", True))
@@ -905,8 +1024,8 @@ class AutoCropStudioApp(ctk.CTk):
             text="Tự động cắt viền",
             variable=self.autocrop_var,
             font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=BRAND_GREEN_DARK,
-            progress_color=BRAND_GREEN,
+            text_color=BRAND_PINK_DARK,
+            progress_color=BRAND_PINK_BTN,
             button_color=BRAND_BLUE,
             button_hover_color=BRAND_BLUE_HOVER,
             command=self._save_settings,
@@ -926,8 +1045,8 @@ class AutoCropStudioApp(ctk.CTk):
             from_=5,
             to=50,
             number_of_steps=45,
-            fg_color="#D7E6CA",
-            progress_color=BRAND_GREEN,
+            fg_color="#F2CFE2",
+            progress_color=BRAND_PINK_BTN,
             button_color=BRAND_BLUE,
             button_hover_color=BRAND_BLUE_HOVER,
             command=self._on_threshold_changed,
@@ -943,7 +1062,7 @@ class AutoCropStudioApp(ctk.CTk):
             variable=self.enhance_var,
             font=ctk.CTkFont(size=12, weight="bold"),
             text_color=BRAND_BLUE,
-            progress_color=BRAND_GREEN,
+            progress_color=BRAND_PINK_BTN,
             button_color=BRAND_BLUE,
             button_hover_color=BRAND_BLUE_HOVER,
             command=self._save_settings,
@@ -952,13 +1071,13 @@ class AutoCropStudioApp(ctk.CTk):
 
         # 5. Phím tắt chụp ảnh
         hotkey_frame = ctk.CTkFrame(
-            self.sidebar,
+            sidebar_body,
             corner_radius=10,
             fg_color=BRAND_BLUE_SOFT,
             border_width=1,
             border_color=BRAND_BLUE_BORDER,
         )
-        hotkey_frame.grid(row=8, column=0, sticky="ew", padx=12, pady=(0, 10))
+        hotkey_frame.grid(row=7, column=0, sticky="ew", padx=6, pady=(0, 8))
         hotkey_frame.grid_columnconfigure(0, weight=1)
 
         ctk.CTkLabel(
@@ -996,9 +1115,41 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.hotkey_btn.grid(row=0, column=1)
 
-        # Định dạng ảnh & Thư mục lưu
-        fmt_row = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        fmt_row.grid(row=9, column=0, sticky="ew", padx=12, pady=(0, 8))
+        # 6. Thời lượng mỗi file quay video (1, 2, 3, 5 phút)
+        ctk.CTkLabel(
+            sidebar_body,
+            text="Thời lượng file quay (Bíp nhắc mỗi 20 giây)",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=BRAND_BLUE,
+        ).grid(row=8, column=0, sticky="w", padx=6, pady=(2, 3))
+
+        saved_mins_raw = self._settings.get("video_segment_minutes", DEFAULT_VIDEO_MINUTES)
+        try:
+            saved_mins = int(saved_mins_raw)
+        except Exception:
+            saved_mins = DEFAULT_VIDEO_MINUTES
+        init_dur_label = next(
+            (label for label, m in VIDEO_DURATION_OPTIONS.items() if m == saved_mins),
+            f"{DEFAULT_VIDEO_MINUTES} phút",
+        )
+        self.video_duration_var = ctk.StringVar(value=init_dur_label)
+        self.video_duration_seg = ctk.CTkSegmentedButton(
+            sidebar_body,
+            values=list(VIDEO_DURATION_OPTIONS.keys()),
+            variable=self.video_duration_var,
+            fg_color=BRAND_BLUE_SOFT,
+            selected_color=BRAND_PINK_BTN,
+            selected_hover_color=BRAND_PINK_HOVER,
+            unselected_color=BRAND_BLUE_MID,
+            unselected_hover_color=BRAND_BLUE_MID_HOVER,
+            text_color="#FFFFFF",
+            command=self._on_video_duration_selected,
+        )
+        self.video_duration_seg.grid(row=9, column=0, sticky="ew", padx=6, pady=(0, 8))
+
+        # 7. Định dạng ảnh & Thư mục lưu
+        fmt_row = ctk.CTkFrame(sidebar_body, fg_color="transparent")
+        fmt_row.grid(row=10, column=0, sticky="ew", padx=6, pady=(0, 8))
         fmt_row.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
@@ -1026,8 +1177,8 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.img_format_seg.grid(row=0, column=1, sticky="ew")
 
-        dir_row = ctk.CTkFrame(self.sidebar, fg_color="transparent")
-        dir_row.grid(row=10, column=0, sticky="ew", padx=12, pady=(0, 12))
+        dir_row = ctk.CTkFrame(sidebar_body, fg_color="transparent")
+        dir_row.grid(row=11, column=0, sticky="ew", padx=6, pady=(0, 4))
         dir_row.grid_columnconfigure(0, weight=1)
 
         self.dir_label = ctk.CTkLabel(
@@ -1054,42 +1205,46 @@ class AutoCropStudioApp(ctk.CTk):
         )
         self.choose_dir_btn.grid(row=0, column=1)
 
-        # 6. Nút Chụp ảnh & Nút Quay video (tự động tách file mỗi 2 phút)
+        # 8. Khu vực nút hành động chính cố định bên dưới (Chụp ảnh & Quay video)
+        actions_footer = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        actions_footer.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 10))
+        actions_footer.grid_columnconfigure(0, weight=1)
+
         self.snapshot_btn = ctk.CTkButton(
-            self.sidebar,
+            actions_footer,
             text=f"📷 Chụp ảnh [{format_hotkey_display(self._snapshot_hotkey)}]",
-            height=44,
+            height=42,
             font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color=BRAND_GREEN_BTN,
-            hover_color=BRAND_GREEN_HOVER,
+            fg_color=BRAND_PINK_BTN,
+            hover_color=BRAND_PINK_HOVER,
             text_color="#FFFFFF",
             command=self._take_snapshot,
         )
-        self.snapshot_btn.grid(row=11, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self.snapshot_btn.grid(row=0, column=0, sticky="ew", pady=(0, 8))
 
         self.record_btn = ctk.CTkButton(
-            self.sidebar,
-            text="⏺ Bắt đầu quay (Tách 2 phút/file)",
-            height=46,
+            actions_footer,
+            text=self._record_idle_button_text(),
+            height=44,
             font=ctk.CTkFont(size=14, weight="bold"),
             fg_color=BRAND_BLUE,
             hover_color=BRAND_BLUE_HOVER,
             text_color="#FFFFFF",
             command=self._toggle_recording,
         )
-        self.record_btn.grid(row=12, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self.record_btn.grid(row=1, column=0, sticky="ew")
 
         if not check_ffmpeg_available():
             ctk.CTkLabel(
-                self.sidebar,
+                actions_footer,
                 text="⚠ Thiếu FFmpeg (chạy `pip install imageio-ffmpeg`).",
                 font=ctk.CTkFont(size=11),
                 text_color="#D97706",
                 wraplength=300,
                 justify="left",
-            ).grid(row=13, column=0, sticky="ew", padx=12, pady=(0, 8))
+            ).grid(row=2, column=0, sticky="ew", pady=(6, 0))
 
-        # === HÀNG 2: THANH TRẠNG THÁI + THÔNG TIN ĐƠN VỊ ===
+        # === HÀNG 2: THANH TRẠNG THÁI + THÔNG TIN LIÊN HỆ ===
         status_bar = ctk.CTkFrame(self, height=36, corner_radius=8, fg_color=BRAND_BLUE)
         status_bar.grid(row=2, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 12))
         status_bar.grid_columnconfigure(0, weight=1)
@@ -1105,9 +1260,9 @@ class AutoCropStudioApp(ctk.CTk):
 
         ctk.CTkLabel(
             status_bar,
-            text=f"{CLINIC_NAME}  •  {IT_CONTACT}",
+            text=f"Liên hệ: {IT_CONTACT}",
             font=ctk.CTkFont(size=12, weight="bold"),
-            text_color="#C6F39B",
+            text_color="#FBCFE8",
             anchor="e",
         ).grid(row=0, column=1, sticky="e", padx=(10, 14), pady=6)
 
@@ -1132,7 +1287,7 @@ class AutoCropStudioApp(ctk.CTk):
         """Khóa hoặc mở khóa toàn bộ 4 thanh chỉnh màu & nút Mặc định."""
         locked = self._color_locked
         state = "disabled" if locked else "normal"
-        prog_col = "#94A3B8" if locked else BRAND_GREEN
+        prog_col = "#94A3B8" if locked else BRAND_PINK_BTN
         btn_col = "#64748B" if locked else BRAND_BLUE
         lbl_col = TEXT_MUTED if locked else TEXT_DARK
 
@@ -1490,6 +1645,17 @@ class AutoCropStudioApp(ctk.CTk):
                     time.sleep(0.015)
                     continue
 
+                # Đảm bảo khung hình chụp & quay đúng độ phân giải đã chọn (vd: 480p)
+                # ngay cả khi camera/capture card bỏ qua thiết lập CAP_PROP_FRAME_HEIGHT
+                if resolution is not None:
+                    _, req_h = resolution
+                    fh, fw = frame.shape[:2]
+                    if fh > req_h:
+                        scale_res = req_h / float(fh)
+                        new_h = max(2, (int(req_h) // 2) * 2)
+                        new_w = max(2, (int(round(fw * scale_res)) // 2) * 2)
+                        frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
                 # Đẩy khung hình gốc (chưa chỉnh màu) vào bộ quay video để phát hiện viền chuẩn xác
                 recorder = self._recorder
                 if recorder is not None and recorder.is_recording:
@@ -1554,19 +1720,25 @@ class AutoCropStudioApp(ctk.CTk):
             self.preview_label.configure(image=photo, text="")
 
         if self._recorder is not None and self._recorder.is_recording:
-            sec = int(self._recorder.elapsed_seconds)
+            elapsed = self._recorder.elapsed_seconds
+            beep_step = int(elapsed // RECORDING_BEEP_INTERVAL_SECONDS)
+            if beep_step > self._last_rec_beep_step:
+                self._last_rec_beep_step = beep_step
+                play_recording_beep_sound(self)
+
+            sec = int(elapsed)
             hh, rem = divmod(sec, 3600)
             mm, ss = divmod(rem, 60)
             part_no = self._recorder.current_part
             snap_suffix = f"  |  📸 {self._rec_snapshot_count} ảnh" if self._rec_snapshot_count > 0 else ""
             self.live_badge.configure(
                 text=f"● ĐANG QUAY  {hh:02d}:{mm:02d}:{ss:02d} (Phần {part_no}){snap_suffix}",
-                text_color="#F87171",
+                text_color="#FB7185",
             )
         elif self._is_processing:
             self.live_badge.configure(text="⏳ ĐANG XỬ LÝ HẬU KỲ...", text_color="#FBBF24")
         else:
-            self.live_badge.configure(text="● LIVE PREVIEW", text_color=BRAND_GREEN)
+            self.live_badge.configure(text="● LIVE PREVIEW", text_color="#38BDF8")
 
         self._preview_after_id = self.after(45, self._update_preview_loop)
 
@@ -1699,7 +1871,7 @@ class AutoCropStudioApp(ctk.CTk):
             self._stop_recording()
 
     def _on_segment_saved_background(self, seg: SegmentResult) -> None:
-        """Thông báo khi 1 file phân đoạn 2 phút đã được lưu xong trong lúc vẫn đang quay tiếp."""
+        """Thông báo khi 1 phân đoạn video đã được lưu xong trong lúc vẫn đang quay tiếp."""
         fname = os.path.basename(seg.output_path)
         self._set_status(
             f"Đã tự động lưu xong Phần {seg.part_number} ({fname}, {seg.duration_sec:.0f}s) • Đang tiếp tục quay..."
@@ -1723,6 +1895,7 @@ class AutoCropStudioApp(ctk.CTk):
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         out_path = os.path.join(self.output_dir, f"video_{timestamp}.mp4")
         target_fps = 30.0 if self._current_fps < 12.0 else round(min(max(self._current_fps, 15.0), 60.0))
+        seg_minutes = self._get_selected_video_minutes()
 
         recorder = AVRecorder(
             output_path=out_path,
@@ -1736,7 +1909,7 @@ class AutoCropStudioApp(ctk.CTk):
             enhance_alpha=self._enhance_alpha,
             enhance_beta=self._enhance_beta,
             color_settings=self._get_color_settings(),
-            segment_seconds=VIDEO_SEGMENT_SECONDS,
+            segment_seconds=float(seg_minutes * 60),
             on_segment_saved=self._on_segment_saved_background,
         )
 
@@ -1748,6 +1921,7 @@ class AutoCropStudioApp(ctk.CTk):
 
         self._recorder = recorder
         self._rec_snapshot_count = 0
+        self._last_rec_beep_step = 0
         self._set_controls_locked(recording=True)
         self.record_btn.configure(
             text="⏹ Dừng quay (Stop)",
@@ -1756,7 +1930,7 @@ class AutoCropStudioApp(ctk.CTk):
         )
         hotkey_text = format_hotkey_display(self._snapshot_hotkey)
         self._set_status(
-            f"Đang quay ({w}x{h} @ {target_fps:.0f} FPS, tự tách mỗi 2 phút) — Nhấn [{hotkey_text}] để chụp ảnh!"
+            f"Đang quay ({w}x{h} @ {target_fps:.0f} FPS, tách {seg_minutes} phút/file, bíp nhắc mỗi 20s) — Nhấn [{hotkey_text}] để chụp ảnh!"
         )
 
     def _stop_recording(self) -> None:
@@ -1765,6 +1939,7 @@ class AutoCropStudioApp(ctk.CTk):
             return
 
         self._recorder = None
+        self._last_rec_beep_step = 0
         self._is_processing = True
         self.record_btn.configure(
             text="⏳ Đang xuất video...",
@@ -1789,7 +1964,7 @@ class AutoCropStudioApp(ctk.CTk):
         self._is_processing = False
         self._set_controls_locked(recording=False)
         self.record_btn.configure(
-            text="⏺ Bắt đầu quay (Tách 2 phút/file)",
+            text=self._record_idle_button_text(),
             state="normal",
             fg_color=BRAND_BLUE,
             hover_color=BRAND_BLUE_HOVER,
@@ -1823,7 +1998,7 @@ class AutoCropStudioApp(ctk.CTk):
         self._is_processing = False
         self._set_controls_locked(recording=False)
         self.record_btn.configure(
-            text="⏺ Bắt đầu quay (Tách 2 phút/file)",
+            text=self._record_idle_button_text(),
             state="normal",
             fg_color=BRAND_BLUE,
             hover_color=BRAND_BLUE_HOVER,
@@ -1836,6 +2011,7 @@ class AutoCropStudioApp(ctk.CTk):
         self.camera_selector.set_state(state)
         self.mic_selector.set_state(state)
         self.resolution_seg.configure(state=state)
+        self.video_duration_seg.configure(state=state)
         self.refresh_btn.configure(state=state)
         self.choose_dir_btn.configure(state=state)
         self.snapshot_btn.configure(state="normal")

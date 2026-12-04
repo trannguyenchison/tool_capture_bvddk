@@ -3,7 +3,7 @@ chcp 65001 >nul
 setlocal
 
 echo ==============================================================
-echo   BUILD APP WINDOWS - PHONG KHAM DA KHOA TRUNG CANG
+echo   BUILD APP WINDOWS - BENH VIEN DA KHOA KIEN GIANG
 echo ==============================================================
 
 :: Kiem tra Python
@@ -41,8 +41,8 @@ echo [3/4] Dang dong goi thanh ung dung Windows (.exe) ...
     --clean ^
     --onedir ^
     --windowed ^
-    --name "TrungCang_Capture" ^
-    --icon "assets\app_icon.ico" ^
+    --name "BVDK_KienGiang_Capture" ^
+    --icon "assets\logo.ico" ^
     --add-data "assets;assets" ^
     --collect-all customtkinter ^
     --collect-all imageio_ffmpeg ^
@@ -57,8 +57,8 @@ if errorlevel 1 (
 )
 
 echo [4/4] HOAN TAT!
-echo File chay nam tai: dist\TrungCang_Capture\TrungCang_Capture.exe
-echo (Khi copy sang may Windows khac, hay copy NGUYEN THU MUC dist\TrungCang_Capture)
+echo File chay nam tai: dist\BVDK_KienGiang_Capture\BVDK_KienGiang_Capture.exe
+echo (Khi copy sang may Windows khac, hay copy NGUYEN THU MUC dist\BVDK_KienGiang_Capture)
 echo.
-explorer "dist\TrungCang_Capture"
+explorer "dist\BVDK_KienGiang_Capture"
 pause
