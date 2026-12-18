@@ -6,6 +6,7 @@ và xử lý hậu kỳ cắt viền đen + chỉnh màu + tăng nét + ghép MP
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 import os
@@ -26,9 +27,11 @@ import sounddevice as sd
 from autocrop import (
     ColorSettings,
     CropBox,
+    OverlayInfo,
     build_ffmpeg_color_filters,
     build_ffmpeg_enhance_filters,
     detect_video_crop_box,
+    write_clock_overlay_rawvideo,
 )
 
 
@@ -289,6 +292,7 @@ class _VideoSegment:
         self.video_queue: "queue.Queue[Optional[Tuple[float, np.ndarray]]]" = queue.Queue(maxsize=120)
         self.audio_queue: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=300)
 
+        self.start_wall_time: datetime = datetime.now()
         self.start_time: float = time.perf_counter()
         self.end_time: float = self.start_time
         self.frames_written: int = 0
@@ -410,15 +414,16 @@ class AVRecorder:
         black_threshold: int = 12,
         crop_trim: int = 6,
         enhance: bool = True,
-        enhance_alpha: float = 1.08,
-        enhance_beta: float = 8.0,
+        enhance_alpha: float = 1.12,
+        enhance_beta: float = 16.0,
         color_settings: Optional[ColorSettings] = None,
+        overlay_info: Optional[OverlayInfo] = None,
         segment_seconds: float = 120.0,
         on_segment_saved: Optional[Callable[[SegmentResult], None]] = None,
     ) -> None:
         self.base_output_path = output_path
         self.frame_size = frame_size
-        self.target_fps = max(10.0, min(float(target_fps), 60.0))
+        self.target_fps = max(10.0, min(float(target_fps), 30.0))
         self.audio_device = audio_device
         self.auto_crop = auto_crop
         self.black_threshold = black_threshold
@@ -427,6 +432,7 @@ class AVRecorder:
         self.enhance_alpha = float(enhance_alpha)
         self.enhance_beta = float(enhance_beta)
         self.color_settings = color_settings or ColorSettings()
+        self.overlay_info = overlay_info
         self.segment_seconds = max(10.0, float(segment_seconds)) if segment_seconds > 0 else 0.0
         self.on_segment_saved = on_segment_saved
 
@@ -603,7 +609,12 @@ class AVRecorder:
                 and os.path.exists(seg.temp_audio_path)
                 and os.path.getsize(seg.temp_audio_path) > 44
             )
-            self._mux_with_ffmpeg(seg=seg, crop_box=crop_box, include_audio=audio_ready)
+            self._mux_with_ffmpeg(
+                seg=seg,
+                crop_box=crop_box,
+                include_audio=audio_ready,
+                duration_sec=max(duration, seg.frames_written / max(1.0, seg.target_fps)),
+            )
 
             result = SegmentResult(
                 part_number=seg.part_number,
@@ -690,6 +701,7 @@ class AVRecorder:
         seg: _VideoSegment,
         crop_box: Optional[CropBox],
         include_audio: bool,
+        duration_sec: float = 0.0,
     ) -> None:
         """Gọi FFmpeg qua subprocess để cắt viền đen + chỉnh màu + tăng nét + ghép âm thanh thành MP4."""
         ffmpeg_exe = self._ffmpeg_exe or find_ffmpeg_executable()
@@ -705,8 +717,11 @@ class AVRecorder:
         vf_filters: List[str] = []
         if crop_box is not None and crop_box.is_cropped:
             vf_filters.append(crop_box.to_ffmpeg_filter())
+            out_w, out_h = crop_box.width, crop_box.height
         else:
             vf_filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+            out_w = max(2, (seg.frame_size[0] // 2) * 2)
+            out_h = max(2, (seg.frame_size[1] // 2) * 2)
 
         # 1. Chỉnh màu sắc theo thanh trượt của người dùng
         vf_filters.extend(build_ffmpeg_color_filters(self.color_settings))
@@ -721,21 +736,61 @@ class AVRecorder:
                 )
             )
 
-        cmd.extend(["-vf", ",".join(vf_filters)])
+        # 3. Gắn đồng hồ chạy theo từng giây (phía trên tên bác sĩ) + thông tin bác sĩ/bệnh nhân ở góc trên trái
+        overlay_raw_path = os.path.join(seg.temp_dir, "info_overlay_1fps.rgba")
+        overlay_size = write_clock_overlay_rawvideo(
+            self.overlay_info,
+            overlay_raw_path,
+            start_wall_time=seg.start_wall_time,
+            duration_sec=duration_sec,
+            frame_height=out_h,
+            max_width=max(64, out_w - 16),
+        )
+        has_overlay = overlay_size is not None
+
+        if has_overlay and overlay_size is not None:
+            ov_w, ov_h = overlay_size
+            overlay_idx = 2 if include_audio else 1
+            cmd.extend([
+                "-f", "rawvideo",
+                "-pix_fmt", "rgba",
+                "-s", f"{ov_w}x{ov_h}",
+                "-r", "1",
+                "-i", overlay_raw_path,
+            ])
+            if include_audio:
+                filter_complex = (
+                    f"[0:v]{','.join(vf_filters)}[vbase];"
+                    f"[vbase][{overlay_idx}:v]overlay=8:8:format=auto:eof_action=repeat[vout];"
+                    f"[1:a]aresample=async=1:first_pts=0[aout]"
+                )
+                cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]", "-map", "[aout]"])
+            else:
+                filter_complex = (
+                    f"[0:v]{','.join(vf_filters)}[vbase];"
+                    f"[vbase][{overlay_idx}:v]overlay=8:8:format=auto:eof_action=repeat[vout]"
+                )
+                cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]"])
+        else:
+            cmd.extend(["-vf", ",".join(vf_filters)])
+
         cmd.extend([
             "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "20",
+            "-preset", "faster",
+            "-crf", "25",
+            "-maxrate", "2200k",
+            "-bufsize", "4400k",
             "-pix_fmt", "yuv420p",
         ])
 
         if include_audio:
             cmd.extend([
                 "-c:a", "aac",
-                "-b:a", "192k",
-                "-af", "aresample=async=1:first_pts=0",
-                "-shortest",
+                "-b:a", "96k",
             ])
+            if not has_overlay:
+                cmd.extend(["-af", "aresample=async=1:first_pts=0"])
+            cmd.append("-shortest")
 
         cmd.extend(["-movflags", "+faststart", seg.output_path])
 

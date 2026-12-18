@@ -1,13 +1,21 @@
 """
 Module xử lý tự động phát hiện và cắt bỏ viền đen (Auto-crop Black Borders),
 điều chỉnh màu sắc (Sáng / Tương phản / Bão hòa / Tông ấm-lạnh),
-và tăng sáng/tăng nét cho cả ảnh tĩnh và video.
+tăng sáng/tăng nét và gắn lớp phủ thông tin bác sĩ/bệnh nhân cho cả ảnh tĩnh và video.
 """
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import List, Optional, Tuple
+import math
+import os
+import re
+import sys
+
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 
 @dataclass(frozen=True)
@@ -255,8 +263,8 @@ def build_ffmpeg_color_filters(color: Optional[ColorSettings]) -> List[str]:
 
 def enhance_image_frame(
     frame: np.ndarray,
-    alpha: float = 1.08,
-    beta: float = 8.0,
+    alpha: float = 1.12,
+    beta: float = 16.0,
     sharpen: bool = True,
 ) -> np.ndarray:
     """Tăng sáng/tương phản và tăng độ nét cho khung hình BGR sau khi đã cắt viền đen."""
@@ -270,23 +278,26 @@ def enhance_image_frame(
 
 
 def build_ffmpeg_enhance_filters(
-    alpha: float = 1.08,
-    beta: float = 8.0,
+    alpha: float = 1.12,
+    beta: float = 16.0,
     sharpen: bool = True,
 ) -> List[str]:
     """
-    Tạo chuỗi bộ lọc FFmpeg tương đương chính xác với `enhance_image_frame`:
-    - `lutrgb`: tính trực tiếp clip(val * alpha + beta, 0, 255) trên 3 kênh R/G/B
-    - `convolution`: tích chập đúng ma trận tăng nét [[0,-1,0],[-1,5,-1],[0,-1,0]]
+    Tạo chuỗi bộ lọc FFmpeg tối ưu dung lượng & chất lượng cho video y khoa:
+    - `hqdn3d`: khử nhiễu hạt nhẹ của Capture Card (giảm mạnh dung lượng MP4 mà không làm mờ chi tiết)
+    - `lutrgb`: tăng sáng/tương phản clip(val * alpha + beta, 0, 255) trên 3 kênh R/G/B
+    - `unsharp`: tăng nét kênh độ sáng (luma) gọn sạch, không khuếch đại nhiễu màu
     """
     a = f"{float(alpha):.4f}"
     b = f"{float(beta):.4f}"
     expr = f"clip(val*{a}+{b},0,255)"
-    filters = [f"lutrgb=r='{expr}':g='{expr}':b='{expr}'"]
+    filters = [
+        "hqdn3d=1.2:1.2:3:3",
+        f"lutrgb=r='{expr}':g='{expr}':b='{expr}'",
+    ]
 
     if sharpen:
-        k = "0 -1 0 -1 5 -1 0 -1 0"
-        filters.append(f"convolution={k}:{k}:{k}:0 0 0 0 1 0 0 0 0")
+        filters.append("unsharp=3:3:0.45:3:3:0.0")
 
     return filters
 
@@ -371,3 +382,408 @@ def detect_video_crop_box(
         return CropBox(x=x, y=y, width=w, height=h, orig_width=orig_w, orig_height=orig_h)
     finally:
         cap.release()
+
+
+# ----------------------------------------------------------------------
+# THÔNG TIN BÁC SĨ / BỆNH NHÂN (LỚP PHỦ GÓC TRÊN TRÁI & TIỀN TỐ TÊN FILE)
+# ----------------------------------------------------------------------
+def sanitize_filename_part(text: str) -> str:
+    """Làm sạch chuỗi để gắn vào tên file an toàn trên Windows/macOS/Linux (giữ nguyên tiếng Việt)."""
+    cleaned = (text or "").strip()
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "-", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = cleaned.strip(" .-")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class OverlayInfo:
+    """Thông tin bác sĩ & bệnh nhân hiển thị nhỏ ở góc trên bên trái màn hình và gắn tiền tố file."""
+
+    doctor: str = ""
+    patient_name: str = ""
+    patient_id: str = ""
+
+    def normalized(self) -> "OverlayInfo":
+        return OverlayInfo(
+            doctor=(self.doctor or "").strip(),
+            patient_name=(self.patient_name or "").strip(),
+            patient_id=(self.patient_id or "").strip(),
+        )
+
+    @property
+    def lines(self) -> Tuple[str, ...]:
+        info = self.normalized()
+        result: List[str] = []
+        if info.doctor:
+            result.append(f"BS: {info.doctor}")
+        if info.patient_name:
+            result.append(f"BN: {info.patient_name}")
+        if info.patient_id:
+            result.append(f"Mã BN: {info.patient_id}")
+        return tuple(result)
+
+    @property
+    def is_empty(self) -> bool:
+        return len(self.lines) == 0
+
+    @property
+    def file_prefix(self) -> str:
+        """
+        Tiền tố tên file cho ảnh chụp & video:
+        - Nếu nhập cả mã và tên bệnh nhân: '<mã> - <tên bệnh nhân>'
+        - Nếu chỉ nhập 1 trong 2: dùng phần đã nhập
+        - Nếu không nhập cả 2: '' (giữ nguyên tên file mặc định)
+        """
+        pid = sanitize_filename_part(self.patient_id)
+        pname = sanitize_filename_part(self.patient_name)
+        parts = [p for p in (pid, pname) if p]
+        return " - ".join(parts)
+
+
+@lru_cache(maxsize=16)
+def _load_overlay_font(font_size: int) -> ImageFont.ImageFont:
+    """Tải font TrueType hỗ trợ đầy đủ dấu tiếng Việt trên Windows, macOS và Linux."""
+    candidates: List[str] = []
+    if sys.platform.startswith("win"):
+        win_fonts = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+        candidates.extend([
+            os.path.join(win_fonts, "segoeui.ttf"),
+            os.path.join(win_fonts, "arial.ttf"),
+            os.path.join(win_fonts, "tahoma.ttf"),
+        ])
+    elif sys.platform == "darwin":
+        candidates.extend([
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+        ])
+    else:
+        candidates.extend([
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        ])
+
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size=font_size)
+            except Exception:
+                continue
+
+    try:
+        return ImageFont.load_default(size=font_size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _truncate_line_to_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_text_w: int,
+) -> str:
+    """Cắt gọn chuỗi có dấu '…' nếu vượt quá chiều rộng cho phép."""
+    if max_text_w <= 20:
+        return text
+    l, _, r, _ = draw.textbbox((0, 0), text, font=font)
+    if (r - l) <= max_text_w:
+        return text
+
+    trimmed = text
+    while len(trimmed) > 3:
+        trimmed = trimmed[:-1]
+        candidate = trimmed.rstrip() + "…"
+        l, _, r, _ = draw.textbbox((0, 0), candidate, font=font)
+        if (r - l) <= max_text_w:
+            return candidate
+    return trimmed + "…"
+
+
+CLOCK_WIDTH_REF = "88/88/8888 88:88:88"
+
+
+def _compute_overlay_font_size(frame_height: int) -> int:
+    """Cỡ chữ nhỏ gọn, tỉ lệ theo chiều cao khung hình (~14px ở 720p, ~11px trên khung preview)."""
+    return max(11, min(15, int(round(max(240, frame_height) * 0.019))))
+
+
+def _render_lines_rgba(
+    lines: Tuple[str, ...],
+    font_size: int,
+    max_width: Optional[int],
+    has_clock_first: bool = False,
+) -> Optional[Image.Image]:
+    if not lines:
+        return None
+
+    font = _load_overlay_font(font_size)
+    pad_x = 7
+    pad_y = 4
+    line_gap = 3
+
+    dummy = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+    dummy_draw = ImageDraw.Draw(dummy)
+
+    max_text_w = (max(24, max_width - pad_x * 2)) if max_width is not None else None
+    fitted_lines: List[str] = []
+    metrics: List[Tuple[int, int, int, int]] = []
+    max_line_w = 0
+    total_text_h = 0
+
+    for idx, raw_line in enumerate(lines):
+        line = (
+            _truncate_line_to_width(dummy_draw, raw_line, font, max_text_w)
+            if max_text_w is not None
+            else raw_line
+        )
+        fitted_lines.append(line)
+        l, t, r, b = dummy_draw.textbbox((0, 0), line, font=font)
+        lw = max(1, r - l)
+        lh = max(1, b - t)
+        if idx == 0 and has_clock_first:
+            rl, rt, rr, rb = dummy_draw.textbbox((0, 0), CLOCK_WIDTH_REF, font=font)
+            lw = max(lw, rr - rl)
+            lh = max(lh, rb - rt)
+        metrics.append((l, t, lw, lh))
+        if lw > max_line_w:
+            max_line_w = lw
+        total_text_h += lh
+        if idx > 0:
+            total_text_h += line_gap
+
+    badge_w = max(2, max_line_w + pad_x * 2)
+    badge_h = max(2, total_text_h + pad_y * 2)
+
+    img = Image.new("RGBA", (badge_w, badge_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    draw.rounded_rectangle(
+        [(0, 0), (badge_w - 1, badge_h - 1)],
+        radius=5,
+        fill=(0, 0, 0, 130),
+    )
+
+    y_cursor = pad_y
+    for line, (l, t, _lw, lh) in zip(fitted_lines, metrics):
+        tx = pad_x - l
+        ty = y_cursor - t
+        # Bóng đổ mảnh 1px giúp chữ trắng luôn sắc nét trên mọi nền sáng/tối
+        draw.text((tx + 1, ty + 1), line, font=font, fill=(0, 0, 0, 190))
+        draw.text((tx, ty), line, font=font, fill=(255, 255, 255, 245))
+        y_cursor += lh + line_gap
+
+    return img
+
+
+def _build_overlay_lines(
+    info: Optional[OverlayInfo],
+    clock_text: Optional[str] = None,
+) -> Tuple[Tuple[str, ...], bool]:
+    """Ghép dòng đồng hồ lên phía trên dòng tên bác sĩ/bệnh nhân."""
+    clk = (clock_text or "").strip()
+    info_lines = info.lines if info is not None else ()
+    if clk:
+        return (clk,) + info_lines, True
+    return info_lines, False
+
+
+def render_info_overlay_rgba(
+    info: Optional[OverlayInfo],
+    frame_height: int,
+    max_width: Optional[int] = None,
+    clock_text: Optional[str] = None,
+) -> Optional[Image.Image]:
+    """
+    Kết xuất nhãn đồng hồ + thông tin bác sĩ/bệnh nhân nhỏ gọn (RGBA) để dán lên góc trên bên trái
+    của Live Preview, ảnh chụp JPG và video MP4.
+    """
+    lines, has_clock = _build_overlay_lines(info, clock_text=clock_text)
+    if not lines:
+        return None
+
+    font_size = _compute_overlay_font_size(frame_height)
+    return _render_lines_rgba(
+        lines,
+        font_size=font_size,
+        max_width=max_width,
+        has_clock_first=has_clock,
+    )
+
+
+@lru_cache(maxsize=32)
+def _render_cached_overlay_arrays(
+    lines: Tuple[str, ...],
+    font_size: int,
+    max_width: int,
+    has_clock_first: bool,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Cache mảng BGR & alpha cho Live Preview 30 FPS mà không phải vẽ lại PIL mỗi khung hình."""
+    img = _render_lines_rgba(
+        lines,
+        font_size=font_size,
+        max_width=max_width,
+        has_clock_first=has_clock_first,
+    )
+    if img is None:
+        return None
+
+    rgba = np.asarray(img, dtype=np.uint8)
+    bgr = rgba[:, :, [2, 1, 0]].astype(np.float32)
+    alpha = (rgba[:, :, 3:4].astype(np.float32)) / 255.0
+    bgr.setflags(write=False)
+    alpha.setflags(write=False)
+    return bgr, alpha
+
+
+def draw_info_overlay_bgr(
+    frame: np.ndarray,
+    info: Optional[OverlayInfo],
+    margin: int = 8,
+    clock_text: Optional[str] = None,
+) -> np.ndarray:
+    """Dán lớp phủ đồng hồ + thông tin bác sĩ/bệnh nhân lên góc trên bên trái khung hình BGR."""
+    if frame is None or frame.size == 0:
+        return frame
+
+    lines, has_clock = _build_overlay_lines(info, clock_text=clock_text)
+    if not lines:
+        return frame
+
+    fh, fw = frame.shape[:2]
+    if fw <= margin * 2 + 20 or fh <= margin * 2 + 20:
+        return frame
+
+    font_size = _compute_overlay_font_size(fh)
+    # Làm tròn max_width về bội số 16 để tái sử dụng cache hiệu quả khi cửa sổ đổi kích thước
+    max_width = max(48, ((fw - margin * 2) // 16) * 16)
+    cached = _render_cached_overlay_arrays(lines, font_size, max_width, has_clock)
+    if cached is None:
+        return frame
+
+    overlay_bgr, alpha = cached
+    oh, ow = overlay_bgr.shape[:2]
+
+    y1 = margin
+    x1 = margin
+    y2 = min(fh, y1 + oh)
+    x2 = min(fw, x1 + ow)
+    rh = y2 - y1
+    rw = x2 - x1
+    if rh <= 0 or rw <= 0:
+        return frame
+
+    out = frame.copy()
+    roi = out[y1:y2, x1:x2].astype(np.float32)
+    ov = overlay_bgr[:rh, :rw]
+    al = alpha[:rh, :rw]
+    blended = roi * (1.0 - al) + ov * al
+    out[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
+    return out
+
+
+def save_info_overlay_png(
+    info: Optional[OverlayInfo],
+    output_path: str,
+    frame_height: int,
+    max_width: Optional[int] = None,
+    clock_text: Optional[str] = None,
+) -> bool:
+    """Lưu nhãn thông tin thành ảnh PNG trong suốt (RGBA) để FFmpeg ghép lên góc trên bên trái video."""
+    img = render_info_overlay_rgba(
+        info,
+        frame_height=frame_height,
+        max_width=max_width,
+        clock_text=clock_text,
+    )
+    if img is None:
+        return False
+    img.save(output_path, format="PNG")
+    return True
+
+
+def write_clock_overlay_rawvideo(
+    info: Optional[OverlayInfo],
+    output_path: str,
+    start_wall_time: datetime,
+    duration_sec: float,
+    frame_height: int,
+    max_width: Optional[int] = None,
+) -> Optional[Tuple[int, int]]:
+    """
+    Tạo 1 file rawvideo RGBA tốc độ 1 FPS chứa đồng hồ chạy theo từng giây (phía trên tên bác sĩ)
+    + thông tin bác sĩ/bệnh nhân cố định để FFmpeg ghép lên góc trên trái video MP4 cực nhanh,
+    không phụ thuộc libfreetype/fontconfig.
+    Trả về kích thước (width, height) của lớp phủ.
+    """
+    font_size = _compute_overlay_font_size(frame_height)
+    font = _load_overlay_font(font_size)
+    pad_x = 7
+    pad_y = 4
+    line_gap = 3
+
+    dummy = Image.new("RGBA", (1, 1), (0, 0, 0, 0))
+    dummy_draw = ImageDraw.Draw(dummy)
+    max_text_w = (max(24, max_width - pad_x * 2)) if max_width is not None else None
+
+    # Đo kích thước dòng đồng hồ theo chuỗi rộng nhất để khung không bị rung giữa các giây
+    cl, ct, cr, cb = dummy_draw.textbbox((0, 0), CLOCK_WIDTH_REF, font=font)
+    clock_w = max(1, cr - cl)
+    clock_h = max(1, cb - ct)
+
+    static_lines_raw = info.lines if info is not None else ()
+    static_fitted: List[str] = []
+    static_metrics: List[Tuple[int, int, int, int]] = []
+    max_line_w = clock_w
+    total_text_h = clock_h
+
+    for raw_line in static_lines_raw:
+        line = (
+            _truncate_line_to_width(dummy_draw, raw_line, font, max_text_w)
+            if max_text_w is not None
+            else raw_line
+        )
+        static_fitted.append(line)
+        l, t, r, b = dummy_draw.textbbox((0, 0), line, font=font)
+        lw = max(1, r - l)
+        lh = max(1, b - t)
+        static_metrics.append((l, t, lw, lh))
+        if lw > max_line_w:
+            max_line_w = lw
+        total_text_h += line_gap + lh
+
+    badge_w = max(2, max_line_w + pad_x * 2)
+    badge_h = max(2, total_text_h + pad_y * 2)
+
+    # Vẽ sẵn nền + các dòng BS / BN / Mã BN đúng 1 lần duy nhất
+    base_img = Image.new("RGBA", (badge_w, badge_h), (0, 0, 0, 0))
+    base_draw = ImageDraw.Draw(base_img)
+    base_draw.rounded_rectangle(
+        [(0, 0), (badge_w - 1, badge_h - 1)],
+        radius=5,
+        fill=(0, 0, 0, 130),
+    )
+
+    y_cursor = pad_y + clock_h + line_gap
+    for line, (l, t, _lw, lh) in zip(static_fitted, static_metrics):
+        tx = pad_x - l
+        ty = y_cursor - t
+        base_draw.text((tx + 1, ty + 1), line, font=font, fill=(0, 0, 0, 190))
+        base_draw.text((tx, ty), line, font=font, fill=(255, 255, 255, 245))
+        y_cursor += lh + line_gap
+
+    total_seconds = max(1, int(math.ceil(max(0.0, duration_sec))) + 1)
+    with open(output_path, "wb") as f:
+        for sec_idx in range(total_seconds):
+            ts_str = (start_wall_time + timedelta(seconds=sec_idx)).strftime("%d/%m/%Y %H:%M:%S")
+            frame_img = base_img.copy()
+            d = ImageDraw.Draw(frame_img)
+            sl, st, _, _ = d.textbbox((0, 0), ts_str, font=font)
+            tx = pad_x - sl
+            ty = pad_y - st
+            d.text((tx + 1, ty + 1), ts_str, font=font, fill=(0, 0, 0, 190))
+            d.text((tx, ty), ts_str, font=font, fill=(255, 255, 255, 245))
+            f.write(frame_img.tobytes())
+
+    return badge_w, badge_h
